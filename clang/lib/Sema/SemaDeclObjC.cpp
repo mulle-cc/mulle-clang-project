@@ -2594,6 +2594,14 @@ Decl *SemaObjC::ActOnMethodImplementationAlias(
 
   NewMethod->createImplicitParams(Context, IFace);
   ImpDecl->addDecl(NewMethod);
+
+  // Inherit method attributes (e.g. objc_user_* annotations) from the
+  // interface/protocol declaration — same logic as the normal method path
+  // uses via CheckObjCMethodOverrides → mergeObjCMethodDecls.
+  if (IFace) {
+    CheckObjCMethodOverrides(NewMethod, IFace, RTC_Unknown);
+  }
+
   return NewMethod;
 }
 // @mulle-objc@ method_implementation sema <

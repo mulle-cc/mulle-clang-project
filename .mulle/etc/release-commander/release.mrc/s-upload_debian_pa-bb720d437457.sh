@@ -1,6 +1,6 @@
 #!/bin/bash
 
-DOWNLOAD_DIR="."
+DOWNLOAD_DIR="${MULLE_CLANG_CPACK_DIR}"
 
 for dist in trixie bookworm
 do

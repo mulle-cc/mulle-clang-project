@@ -24,7 +24,7 @@ esac
 # MEMO: If you can't use ninja copy this file and make it cmake-make or so.
 PREFIX="${PREFIX:-/opt}"
 # VERSION / RC are passed in via mulle-clang-cpack
-VERSION="${VERSION:-22.1.2.5}"
+VERSION="${VERSION:-22.1.2.7}"
 INSTALL_PREFIX="${PREFIX}/mulle-clang-project/${VERSION}${RC}"
 
 # @mulle-objc@ extract mulle-clang patch version (4th component) for clang version suffix >
@@ -143,7 +143,9 @@ done &&
    # remove more stuff we don't need for the compiler and scan-build
    # to keep the compiler package size down
    #
-   ${INSTALL_SUDO} rm "${INSTALL_PREFIX}"/lib/libLLVM*.a
+   ${INSTALL_SUDO} rm -f "${INSTALL_PREFIX}"/lib/libLLVM*.a
    ${INSTALL_SUDO} rm -rf "${INSTALL_PREFIX}"/lib/x86_64-unknown-linux-gnu
    ${INSTALL_SUDO} rm -rf "${INSTALL_PREFIX}"/include/
-)
+) &&
+echo "===> Updating ${PREFIX}/mulle-clang-project/latest symlink ..." >&2 &&
+${INSTALL_SUDO} ln -sfn "${VERSION}${RC}" "${PREFIX}/mulle-clang-project/latest"

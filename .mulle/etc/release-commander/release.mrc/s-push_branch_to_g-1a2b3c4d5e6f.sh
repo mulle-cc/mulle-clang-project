@@ -8,7 +8,7 @@ if [ -z "${BRANCH}" ]; then
    exit 1
 fi
 
-REPO="/home/src/srcL/mulle-clang-22.1.2/mulle-clang-project"
+REPO="${PWD}"
 
 cd "${REPO}"
 

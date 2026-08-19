@@ -2,7 +2,7 @@
 
 set -e
 
-cd mulle-clang-cpack 
+cd "${MULLE_CLANG_CPACK_DIR}"
 
 # 
 

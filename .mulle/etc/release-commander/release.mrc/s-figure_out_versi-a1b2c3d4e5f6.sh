@@ -11,7 +11,7 @@ fi
 
 echo "Version to release: ${VERSION}"
 
-EXPECTED_COMMIT="$(cd /home/src/srcL/mulle-clang-22.1.2/mulle-clang-project && git rev-parse "${MULLE_CLANG_BRANCH}")"
+EXPECTED_COMMIT="$(cd "${PWD}" && git rev-parse "${MULLE_CLANG_BRANCH}")"
 echo "Expected commit: ${EXPECTED_COMMIT} (${MULLE_CLANG_BRANCH})"
 
 # Check if release/tag already exists

@@ -8361,10 +8361,18 @@ llvm::Constant *CGObjCCommonMulleRuntime::GetIvarType(const ObjCIvarDecl *Ivar)
    // '@' differently as '@', '=' or '~' depending
    // on assignment
    //
+   // @mulle-objc@ ivar type: don't expand pointed-to structs/unions >
+   //
+   // A pointer to a struct/union is always pointer-sized regardless of the
+   // pointee's definition. We only expand embedded (by-value) structs/unions
+   // since those affect sizeof. Expanding pointees would make this string
+   // depend on struct visibility at codegen time, which is at best
+   // inconsistent and at worst wrong (see also getIvarHashString).
+   //
    ASTContext::ObjCEncOptions Options = ASTContext::ObjCEncOptions()
-                               .setExpandPointedToStructures()
                                .setExpandStructures()
                                .setIsOutermostType();
+   // @mulle-objc@ ivar type: don't expand pointed-to structs/unions <
    CGM.getContext().getObjCEncodingForTypeImpl(PType, TypeStr, Options, nullptr);
 
    // remember these crazy containers, insert on what looks like a read

@@ -5,7 +5,7 @@
 
 : "${MULLE_CLANG_PROJECT_TAG:?must be set}"
 
-REPO="/home/src/srcO/mulle-cc/mulle-clang-mingw"
+REPO="${MULLE_REPOS_DIR}/mulle-cc/mulle-clang-mingw"
 
 if [ ! -d "$REPO" ]
 then

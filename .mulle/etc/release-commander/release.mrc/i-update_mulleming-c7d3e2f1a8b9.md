@@ -10,7 +10,7 @@ Update the version references in `mulle-clang-mingw` to the new compiler version
 ## Steps
 
 ```bash
-cd /home/src/srcO/mulle-cc/mulle-clang-mingw
+cd ${MULLE_REPOS_DIR}/mulle-cc/mulle-clang-mingw
 # update LLVM_VERSION default in build-llvm.sh (strip patch: 22.1.2.2 -> llvmorg-22.1.2)
 # update README.md version references
 git add build-llvm.sh README.md
