@@ -15,7 +15,7 @@
             "scriptFilename": "s-run_migrate-0002.sh",
             "uuid": "00000001-0000-4000-0000-000000000002",
             "principalTool": "",
-            "status": "done",
+            "status": "todo",
             "skillLevel": "Medium"
         },
         {
@@ -24,7 +24,7 @@
             "scriptFilename": "s-resolve_conflicts-0003.sh",
             "uuid": "00000001-0000-4000-0000-000000000003",
             "principalTool": "",
-            "status": "done",
+            "status": "todo",
             "skillLevel": "High"
         },
         {
@@ -33,7 +33,7 @@
             "scriptFilename": "s-update_outer_repo-0004.sh",
             "uuid": "00000001-0000-4000-0000-000000000004",
             "principalTool": "",
-            "status": "done",
+            "status": "todo",
             "skillLevel": "Low"
         },
         {
@@ -42,7 +42,7 @@
             "scriptFilename": "s-update_readme-0004b.sh",
             "uuid": "00000001-0000-4000-0000-00000000004b",
             "principalTool": "",
-            "status": "done",
+            "status": "todo",
             "skillLevel": "Medium"
         },
         {
@@ -51,7 +51,7 @@
             "scriptFilename": "s-build_and_test-0005.sh",
             "uuid": "00000001-0000-4000-0000-000000000005",
             "principalTool": "",
-            "status": "done",
+            "status": "todo",
             "skillLevel": "Low"
         },
         {
@@ -60,7 +60,7 @@
             "scriptFilename": "s-iterate-0006.sh",
             "uuid": "00000001-0000-4000-0000-000000000006",
             "principalTool": "",
-            "status": "done",
+            "status": "todo",
             "skillLevel": "Low"
         }
     ],
