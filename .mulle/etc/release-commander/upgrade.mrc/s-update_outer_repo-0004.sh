@@ -29,5 +29,5 @@ do
 done
 
 echo "Updated version strings: ${OLD_VERSION} → ${NEW_VERSION}"
-echo "Remember to cp -a the outer repo to 'mulle-clang-${NEW_VERSION}'"
-echo "(not rename — keep the old one as reference) and reconfigure cmake."
+echo "Working directory (MULLE_CLANG_DIR) was chosen in the"
+echo "'Prepare working directory (in-place or copy)' task."
