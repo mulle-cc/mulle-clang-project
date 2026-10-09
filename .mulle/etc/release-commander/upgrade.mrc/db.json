@@ -15,7 +15,7 @@
             "scriptFilename": "s-prepare_working_dir-0001b.sh",
             "uuid": "00000001-0000-4000-0000-00000000001b",
             "principalTool": "",
-            "status": "todo",
+            "status": "done",
             "skillLevel": "Low"
         },
         {
@@ -74,8 +74,8 @@
         }
     ],
     "environmentVariables": {
-        "PWD": "/home/src/srcL/mulle-clang-22.1.8/mulle-clang-project",
-        "MULLE_CLANG_DIR": "/home/src/srcL/mulle-clang-22.1.8",
+        "PWD": "/home/src/srcL/mulle-clang-23.1.3/mulle-clang-project",
+        "MULLE_CLANG_DIR": "/home/src/srcL/mulle-clang-23.1.3",
         "MULLE_OBJC_RUNTIME_DIR": "/home/src/srcO/mulle-objc/mulle-objc-runtime",
         "MULLE_REWRITER_TEST_DIR": "/home/src/srcO/mulle-cc/test-objc-rewriter"
     }
