@@ -24,9 +24,14 @@ OLD_MULLE_DEV_BRANCH="$(grep '^NEW_MULLE_DEV_BRANCH=' "${MIGRATE}" | cut -d'"' -
 echo "OLD: ${OLD_LLVM_TAG}  ${OLD_MULLE_DEV_BRANCH}"
 echo "NEW: ${NEW_LLVM_TAG}  ${NEW_MULLE_DEV_BRANCH}"
 
-# Verify working tree is already clean (only the db.json should be dirty)
-if ! git diff --quiet || ! git diff --cached --quiet; then
-   echo "ERROR: uncommitted changes — commit everything before running" >&2
+# The bundle's own db.json tracks task status and is expected to be dirty;
+# the migration commit below sweeps everything in with `git add -A`. Any
+# *other* uncommitted change is unexpected, so abort rather than commit it.
+other_dirty="$(git status --porcelain \
+  | grep -v 'upgrade\.mrc/db\.json' | grep -v '\.log$' || true)"
+if [ -n "${other_dirty}" ]; then
+   echo "ERROR: unexpected uncommitted changes — commit them before running:" >&2
+   echo "${other_dirty}" >&2
    exit 1
 fi
 

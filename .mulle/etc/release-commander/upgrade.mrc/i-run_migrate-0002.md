@@ -51,15 +51,18 @@ there are uncommitted changes.
 5. On success the script verifies `@mulle-` markers and deletes the tmp
    branch automatically.
 
+## Using the wrapper script
+
+`s-run_migrate-0002.sh` performs the preparation above (patch the vars, copy
+to the outer dir, commit) and then runs the migration, so it can be used
+instead of doing steps 1–2 by hand. It tolerates the bundle's own `db.json`
+being dirty but aborts on any other uncommitted change.
+
 ## Pitfalls
 
-- **Script bug: don't use s-run_migrate-0002.sh directly** — it patches vars
-  then launches migrate without committing first. The migrate script does
-  `git checkout` internally and will abort on uncommitted changes. Instead,
-  manually patch + commit + run as shown above.
-
-- **Uncommitted changes abort the script** — commit everything in
-  `mulle-clang-project` before running.
+- **Uncommitted changes abort `migrate-to-next-release`** — it does a
+  `git checkout` internally. The wrapper script commits for you; if you run
+  the migration by hand, commit everything in `mulle-clang-project` first.
 
 - **Always verify the vars before running:**
   ```bash
@@ -68,9 +71,9 @@ there are uncommitted changes.
 
 ## Same-major patch bumps
 
-The process works for same-major patch bumps (e.g. 22.1.2 → 22.1.8) just like
-major jumps. Patch bumps typically have **zero cherry-pick conflicts** since
-there are no structural changes between minor releases.
+The process works for same-major patch bumps just like major jumps. Patch
+bumps typically have **zero cherry-pick conflicts** since there are no
+structural changes between minor releases.
 
 ## Historical: structural changes from previous major upgrades
 

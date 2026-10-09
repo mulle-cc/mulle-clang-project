@@ -12,29 +12,18 @@ selected directory (`MULLE_CLANG_DIR`); no copy happens here.
    grep '^NEW_LLVM_TAG=' mulle-clang-project/../migrate-to-next-release
    ```
 
-2. Run the version string update script:
+2. Run the version string update script (this also bumps the `VERSION`
+   default in the cmake scripts):
    ```bash
-   OLD_VERSION=22.1.2 NEW_VERSION=22.1.8 \
+   OLD_VERSION=<old-version> NEW_VERSION=<new-version> \
      bash mulle-clang-project/.mulle/etc/release-commander/upgrade.mrc/s-update_outer_repo-0004.sh
    ```
-   This replaces version strings in `BUILD-AND-TEST.md`, `migrate-to-next-release`,
-   and the `VERSION` default in all cmake scripts.
+   This replaces version strings in `BUILD-AND-TEST.md`, the outer
+   `migrate-to-next-release`, and the `VERSION` default in all cmake scripts.
+   The mulle-clang version is `<llvm-version>.<mulle-patch>`; the mulle patch
+   component (4th number) stays the same unless mulle features were added.
 
-3. **Bump the VERSION default in cmake scripts.** The mulle-clang version is
-   `<llvm-version>.<mulle-patch>` (e.g. `22.1.8.7`). The mulle patch component
-   (4th number) stays the same unless mulle features were added:
-   ```bash
-   cd mulle-clang-project
-   sed -i 's/VERSION="${VERSION:-<old-llvm>.<mulle-patch>}"/VERSION="${VERSION:-<new-llvm>.<mulle-patch>}"/' \
-     clang/bin/cmake-ninja.linux \
-     clang/bin/cmake-ninja.darwin \
-     clang/bin/cmake-ninja.windows \
-     clang/bin/cmake-make.linux \
-     clang/bin/cmake-msbuild.windows \
-     clang/bin/cmake-distribution-ninja.linux
-   ```
-
-3. Delete stale build directories (they reference old paths) and reconfigure:
+3. Delete the stale build directory (it references old paths) and reconfigure:
    ```bash
    rm -rf build
    mkdir build && cd build
@@ -47,6 +36,12 @@ selected directory (`MULLE_CLANG_DIR`); no copy happens here.
      ../mulle-clang-project/llvm
    ```
    A full reconfigure is needed whenever the outer directory path changes.
+   `s-build_and_test-0005.sh` later builds `"${MULLE_CLANG_DIR}/build"`.
 
-4. Commit the outer repo changes (but the outer dir typically has no git repo —
-   it's just a working directory).
+4. Commit the inner repo changes (the cmake scripts live in
+   `mulle-clang-project`, which is a git repo; the outer directory itself
+   typically has no git repo):
+   ```bash
+   cd mulle-clang-project
+   git add -A && git commit -m "Bump version strings to <new-version>"
+   ```
