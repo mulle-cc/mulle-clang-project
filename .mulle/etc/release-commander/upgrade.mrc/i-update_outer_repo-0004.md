@@ -45,3 +45,26 @@ selected directory (`MULLE_CLANG_DIR`); no copy happens here.
    cd mulle-clang-project
    git add -A && git commit -m "Bump version strings to <new-version>"
    ```
+
+## Out of scope — do NOT bump these here
+
+These intentionally keep older version strings; updating them at upgrade
+time causes divergence or false conflicts. They are owned by the release
+workflow (`release.mrc`) or by upstream LLVM:
+
+- **Homebrew formula** `.github/workflows/mulle-clang-project.rb` — version,
+  tarball URL/sha and bottle names are staged/promoted at release time.
+- **`release.mrc` run state and docs** `.mulle/etc/release-commander/release.mrc/`
+  (`db.json` `MULLE_CLANG_PROJECT_TAG`/`MULLE_CLANG_BRANCH`/`PWD`, release-notes
+  scripts, `(e.g. 22.1.8.7)` examples) — set for each release.
+- **CI example description strings** in `.github/workflows/{bottle,debs,debian-debs}.yml`
+  and `{bottle,deb,debian-deb}-build.sh` — documentation only.
+- **Upstream container Dockerfiles** `.github/workflows/containers/*/Dockerfile`
+  — pinned by upstream LLVM (still `22.1.4`/`22.1.0` even at `llvmorg-23.1.3`);
+  editing them diverges from upstream and requires recomputing the Windows
+  checksum.
+- **`mulle-clang-cpack`** (separate repo, `create-deb`'s `VERSION` default)
+  — updated by `release.mrc`'s "Prepare mulle-clang-cpack" task.
+
+Also ignore any file that is **not tracked in git** — those are local working
+files, not part of the repo or the migration.
