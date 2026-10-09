@@ -199,6 +199,12 @@ def ObjCBoxedExpr : StmtNode<ObjCObjectLiteral>;
 def ObjCArrayLiteral : StmtNode<ObjCObjectLiteral>;
 def ObjCDictionaryLiteral : StmtNode<ObjCObjectLiteral>;
 def ObjCEncodeExpr : StmtNode<Expr>;
+// @mulle-objc@ @signature >
+def ObjCSignatureExpr : StmtNode<Expr>;
+// @mulle-objc@ @invocation >
+def ObjCInvocationExpr : StmtNode<Expr>;
+// @mulle-objc@ @invocation <
+// @mulle-objc@ @signature <
 def ObjCMessageExpr : StmtNode<Expr>;
 def ObjCSelectorExpr : StmtNode<Expr>;
 def ObjCProtocolExpr : StmtNode<Expr>;

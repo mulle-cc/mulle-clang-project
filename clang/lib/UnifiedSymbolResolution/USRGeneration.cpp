@@ -941,7 +941,16 @@ void USRGenerator::VisitType(QualType T) {
       case BuiltinType::ObjCClass:
         Out << 'O';
         break;
+      /// @mulle-objc@ uniqueid: add builtin type for PROTOCOL >
+      case BuiltinType::ObjCProtocol:
+      /// @mulle-objc@ uniqueid: add builtin type for PROTOCOL <
       case BuiltinType::ObjCSel:
+      /// @mulle-objc@ uniqueid: change type of sel and protocol to long >
+        if (Ctx.getLangOpts().ObjCRuntime.hasMulleMetaABI()) {
+          Out << 'l';
+          break;
+        }
+      /// @mulle-objc@ uniqueid: change type of sel and protocol to long <
         Out << 'e';
         break;
 #define BUILTIN_TYPE(Id, SingletonId)

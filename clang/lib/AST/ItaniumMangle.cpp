@@ -2982,6 +2982,10 @@ static bool isTypeSubstitutable(Qualifiers Quals, const Type *Ty,
     return true;
   if (Ty->isSpecificBuiltinType(BuiltinType::ObjCSel))
     return true;
+  /// @mulle-objc@ uniqueid: add builtin type for PROTOCOL >
+  if (Ty->isSpecificBuiltinType(BuiltinType::ObjCProtocol))
+    return true;
+  /// @mulle-objc@ uniqueid: add builtin type for PROTOCOL <
   if (Ty->isOpenCLSpecificType())
     return true;
   // From Clang 18.0 we correctly treat SVE types as substitution candidates.
@@ -3441,6 +3445,12 @@ void CXXNameMangler::mangleType(const BuiltinType *T) {
   case BuiltinType::ObjCSel:
     Out << "13objc_selector";
     break;
+  /// @mulle-objc@ uniqueid: add builtin type for PROTOCOL >
+  case BuiltinType::ObjCProtocol:
+    Out << "13objc_protocol";
+    break;
+  /// @mulle-objc@ uniqueid: add builtin type for PROTOCOL <
+        
 #define IMAGE_TYPE(ImgType, Id, SingletonId, Access, Suffix) \
   case BuiltinType::Id: \
     type_name = "ocl_" #ImgType "_" #Suffix; \
@@ -5028,6 +5038,10 @@ recurse:
   case Expr::MatrixElementExprClass:
   case Expr::GenericSelectionExprClass:
   case Expr::ObjCEncodeExprClass:
+  // @mulle-objc@ @signature >
+  case Expr::ObjCSignatureExprClass:
+  case Expr::ObjCInvocationExprClass:
+  // @mulle-objc@ @signature <
   case Expr::ObjCIsaExprClass:
   case Expr::ObjCIvarRefExprClass:
   case Expr::ObjCMessageExprClass:
