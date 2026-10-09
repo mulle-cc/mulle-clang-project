@@ -1040,6 +1040,22 @@ namespace {
 
       ConstantAddress   GenerateConstantString(const StringLiteral *SL) override;
 
+      // llvm 23 added these pure virtuals to CGObjCRuntime. The mulle runtime
+      // does not support constant number/array/dictionary literals; Sema
+      // rejects them before codegen, so these are unreachable.
+      ConstantAddress GenerateConstantNumber(const bool Value,
+                                             const QualType &Ty) override;
+      ConstantAddress GenerateConstantNumber(const llvm::APSInt &Value,
+                                             const QualType &Ty) override;
+      ConstantAddress GenerateConstantNumber(const llvm::APFloat &Value,
+                                             const QualType &Ty) override;
+      ConstantAddress
+      GenerateConstantArray(const ArrayRef<llvm::Constant *> &Objects) override;
+      ConstantAddress GenerateConstantDictionary(
+          const ObjCDictionaryLiteral *E,
+          ArrayRef<std::pair<llvm::Constant *, llvm::Constant *>>
+              KeysAndObjects) override;
+
       Qualifiers::ObjCLifetime getBlockCaptureLifetime(QualType QT, bool ByrefLayout);
 
       virtual llvm::Constant *BuildGCBlockLayout(CodeGen::CodeGenModule &CGM,
@@ -1359,6 +1375,11 @@ namespace {
       void GenerateDirectMethodPrologue(CodeGenFunction &CGF, llvm::Function *Fn,
                                         const ObjCMethodDecl *OMD,
                                         const ObjCContainerDecl *CD) override;
+      // llvm 23 added this pure virtual to CGObjCRuntime.
+      void GenerateDirectMethodsPreconditionCheck(CodeGenFunction &CGF,
+                                                  llvm::Function *Fn,
+                                                  const ObjCMethodDecl *OMD,
+                                                  const ObjCContainerDecl *CD) override;
 #pragma mark - Runtime structures
 
       llvm::Value *GetClass(CodeGenFunction &CGF,
@@ -2783,6 +2804,38 @@ static MulleNSStringTier ClassifyNSStringTier( StringRef Str, bool UTF8Mode)
       }
    }
    return isUCS2 ? MulleNSStringTierUCS2 : MulleNSStringTierUCS4;
+}
+
+
+ConstantAddress CGObjCCommonMulleRuntime::GenerateConstantNumber(
+    const bool Value, const QualType &Ty) {
+   llvm_unreachable("mulle runtime does not support ObjC number literal "
+                    "constant initializers");
+}
+
+ConstantAddress CGObjCCommonMulleRuntime::GenerateConstantNumber(
+    const llvm::APSInt &Value, const QualType &Ty) {
+   llvm_unreachable("mulle runtime does not support ObjC number literal "
+                    "constant initializers");
+}
+
+ConstantAddress CGObjCCommonMulleRuntime::GenerateConstantNumber(
+    const llvm::APFloat &Value, const QualType &Ty) {
+   llvm_unreachable("mulle runtime does not support ObjC number literal "
+                    "constant initializers");
+}
+
+ConstantAddress CGObjCCommonMulleRuntime::GenerateConstantArray(
+    const ArrayRef<llvm::Constant *> &Objects) {
+   llvm_unreachable("mulle runtime does not support ObjC array literal "
+                    "constant initializers");
+}
+
+ConstantAddress CGObjCCommonMulleRuntime::GenerateConstantDictionary(
+    const ObjCDictionaryLiteral *E,
+    ArrayRef<std::pair<llvm::Constant *, llvm::Constant *>> KeysAndObjects) {
+   llvm_unreachable("mulle runtime does not support ObjC dictionary literal "
+                    "constant initializers");
 }
 
 
@@ -4886,6 +4939,13 @@ void CGObjCMulleRuntime::GenerateDirectMethodPrologue(CodeGenFunction &CGF, llvm
                                                       const ObjCMethodDecl *OMD,
                                                       const ObjCContainerDecl *CD)
 {
+}
+
+void CGObjCMulleRuntime::GenerateDirectMethodsPreconditionCheck(
+    CodeGenFunction &CGF, llvm::Function *Fn, const ObjCMethodDecl *OMD,
+    const ObjCContainerDecl *CD)
+{
+   // The mulle runtime does not support @objc_direct methods; nothing to check.
 }
 
 /// Create the CallArgList
@@ -7336,7 +7396,7 @@ void FragileHazards::emitReadHazard(CGBuilderTy &Builder) {
 void FragileHazards::emitHazardsInNewBlocks() {
   if (Locals.empty()) return;
 
-  CGBuilderTy Builder(CGF, CGF.getLLVMContext());
+  CGBuilderTy Builder(CGF.CGM, CGF.getLLVMContext());
 
   // Iterate through all blocks, skipping those prior to the try.
   for (llvm::Function::iterator

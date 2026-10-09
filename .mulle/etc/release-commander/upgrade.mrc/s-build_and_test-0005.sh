@@ -19,9 +19,13 @@ cmake --build "${BUILD_DIR}" --target FileCheck count not llvm-config -- -j"$(np
 
 echo "Build and C lit tests OK."
 
-# Ensure mulle-clang symlink exists for mulle-sde tests
+# Ensure mulle-clang symlink exists for mulle-sde tests.
+# The versioned clang binary is clang-<major> (e.g. clang-23); fall back to
+# the unversioned `clang` if it is not present.
 if [ ! -e "${BUILD_DIR}/bin/mulle-clang" ]; then
-   ln -sf clang-22 "${BUILD_DIR}/bin/mulle-clang"
+   clang_target="$(cd "${BUILD_DIR}/bin" && ls clang-[0-9]* 2>/dev/null | head -1)"
+   [ -z "${clang_target}" ] && clang_target="clang"
+   ln -sf "${clang_target}" "${BUILD_DIR}/bin/mulle-clang"
 fi
 
 # mulle-objc-runtime compiler tests (run via mulle-sde, not mulle-test run -l)

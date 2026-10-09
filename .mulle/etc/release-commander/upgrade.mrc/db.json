@@ -51,7 +51,7 @@
             "scriptFilename": "s-update_readme-0004b.sh",
             "uuid": "00000001-0000-4000-0000-00000000004b",
             "principalTool": "",
-            "status": "todo",
+            "status": "done",
             "skillLevel": "Medium"
         },
         {
@@ -60,7 +60,7 @@
             "scriptFilename": "s-build_and_test-0005.sh",
             "uuid": "00000001-0000-4000-0000-000000000005",
             "principalTool": "",
-            "status": "todo",
+            "status": "in-progress",
             "skillLevel": "Low"
         },
         {
