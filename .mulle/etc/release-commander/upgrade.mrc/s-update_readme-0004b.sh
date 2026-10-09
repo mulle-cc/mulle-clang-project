@@ -8,9 +8,11 @@ set -e
 
 cd "${MULLE_CLANG_DIR}/mulle-clang-project"
 
-# 1. Find COMPATIBLE_MULLE_OBJC_RUNTIME_LOAD_VERSION in the compiler
-COMPAT_LOAD="$(grep -r '#define COMPATIBLE_MULLE_OBJC_RUNTIME_LOAD_VERSION' clang/lib/CodeGen/ \
-  | grep -o '[0-9]*$')"
+# 1. Find COMPATIBLE_MULLE_OBJC_RUNTIME_LOAD_VERSION in the compiler.
+# The define has moved between llvm releases (CodeGen -> Basic/ObjCRuntime.h),
+# so search all of clang/include and clang/lib rather than one subdirectory.
+COMPAT_LOAD="$(grep -rh '#define COMPATIBLE_MULLE_OBJC_RUNTIME_LOAD_VERSION' \
+  clang/include/ clang/lib/ | grep -o '[0-9]*$' | head -1)"
 echo "Compiler requires runtime load version: ${COMPAT_LOAD}"
 
 # 2. Find the first *tagged* release in the runtime where LOAD_VERSION >= that value
