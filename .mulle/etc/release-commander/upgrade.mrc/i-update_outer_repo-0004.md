@@ -1,16 +1,8 @@
-Update version strings in the outer `mulle-clang-X.Y.Z` repo
-and create the new outer directory.
+Update version strings in the outer `mulle-clang-X.Y.Z` repo.
 
-**Always create a fresh outer directory** named `mulle-clang-<new-version>`.
-Never rename the old one — keep it as reference. Use `cp -a`:
-
-```bash
-cd /path/to/srcL
-cp -a mulle-clang-22.1.2 mulle-clang-22.1.8
-cd mulle-clang-22.1.8
-```
-
-(Ask the user before copying since LLVM builds are large — ~20GB.)
+The outer directory (fresh copy vs in-place) was already chosen in the
+*Prepare working directory (in-place or copy)* task. Run this task in the
+selected directory (`MULLE_CLANG_DIR`); no copy happens here.
 
 ## Steps
 

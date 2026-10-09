@@ -10,12 +10,21 @@
             "skillLevel": "Low"
         },
         {
+            "title": "Prepare working directory (in-place or copy)",
+            "filename": "i-prepare_working_dir-0001b.md",
+            "scriptFilename": "s-prepare_working_dir-0001b.sh",
+            "uuid": "00000001-0000-4000-0000-00000000001b",
+            "principalTool": "",
+            "status": "todo",
+            "skillLevel": "Low"
+        },
+        {
             "title": "Run migrate-to-next-release (one major step)",
             "filename": "i-run_migrate-0002.md",
             "scriptFilename": "s-run_migrate-0002.sh",
             "uuid": "00000001-0000-4000-0000-000000000002",
             "principalTool": "",
-            "status": "todo",
+            "status": "done",
             "skillLevel": "Medium"
         },
         {
@@ -24,7 +33,7 @@
             "scriptFilename": "s-resolve_conflicts-0003.sh",
             "uuid": "00000001-0000-4000-0000-000000000003",
             "principalTool": "",
-            "status": "todo",
+            "status": "done",
             "skillLevel": "High"
         },
         {
