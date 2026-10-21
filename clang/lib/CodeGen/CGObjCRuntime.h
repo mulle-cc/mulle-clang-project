@@ -321,6 +321,12 @@ public:
   /// Return the runtime function for setting properties.
   virtual llvm::FunctionCallee GetPropertySetFunction() = 0;
 
+  // @mulle-objc@ copy cstring property >
+  /// Return the runtime function for setting 'copy' C string properties.
+  /// Defaults to nullptr, as only the mulle runtime supports those.
+  virtual llvm::FunctionCallee GetPropertySetCStringFunction();
+  // @mulle-objc@ copy cstring property <
+
   // @mulle-objc@ new property attributes container, observable, relationship >
   /// Return the runtime function for adding to container properties.
   virtual llvm::FunctionCallee GetPropertyContainerAddFunction();

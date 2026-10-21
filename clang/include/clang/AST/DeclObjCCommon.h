@@ -51,7 +51,9 @@ enum Kind {
   kind_remover         = 0x800000,
   kind_autorelease     = 0x1000000,
   kind_noautorelease   = 0x2000000,
-  kind_forward         = 0x4000000
+  kind_forward         = 0x4000000,
+  // @mulle-objc@ copy of a C string (char *) duplicates instead of -copy >
+  kind_copy_cstring    = 0x8000000
   // MEMO: change NumPropertyAttrsBits below when adding
   // @mulle-objc@ new property attributes serializable, container, dynamic <
 
@@ -63,7 +65,7 @@ enum Kind {
 enum {
   /// Number of bits fitting all the property attributes.
   // @mulle-objc@ new property attributes serializable, container, dynamic >
-  NumObjCPropertyAttrsBits = 27
+  NumObjCPropertyAttrsBits = 28
   // @mulle-objc@ new property attributes serializable, container, dynamic <};
 };
 

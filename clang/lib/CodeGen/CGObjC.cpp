@@ -1336,6 +1336,9 @@ namespace {
     // @mulle-objc@ new property attribute autorelease > 
     bool isAutorelease() const { return IsAutorelease; }
     // @mulle-objc@ new property attribute autorelease < 
+    // @mulle-objc@ copy cstring property >
+    bool isCString() const { return IsCString; }
+    // @mulle-objc@ copy cstring property <
 
     CharUnits getIvarSize() const { return IvarSize; }
     CharUnits getIvarAlignment() const { return IvarAlignment; }
@@ -1355,6 +1358,9 @@ namespace {
     // @mulle-objc@ new property attribute autorelease > 
     unsigned IsAutorelease : 1;
     // @mulle-objc@ new property attribute autorelease <
+    // @mulle-objc@ copy cstring property >
+    unsigned IsCString : 1;
+    // @mulle-objc@ copy cstring property <
     CharUnits IvarSize;
     CharUnits IvarAlignment;
   };
@@ -1371,6 +1377,12 @@ PropertyImplStrategy::PropertyImplStrategy(CodeGenModule &CGM,
   // @mulle-objc@ new property attribute autorelease > 
   IsAutorelease = prop->isAutorelease();
   // @mulle-objc@ new property attribute autorelease < 
+  // @mulle-objc@ copy cstring property >
+  // a 'copy' char * such as '@property( copy) char *name;' is not copied
+  // as an object (that is impossible), the string is duplicated instead
+  IsCString = IsCopy &&
+              (prop->getPropertyAttributes() & ObjCPropertyAttribute::kind_copy_cstring);
+  // @mulle-objc@ copy cstring property <
   HasStrong = false; // doesn't matter here.
 
   // Evaluate the ivar's size and alignment.
@@ -1763,7 +1775,7 @@ CodeGenFunction::generateObjCGetterBody(const ObjCImplementationDecl *classImpl,
     if( getLangOpts().ObjCRuntime.hasMulleMetaABI())
     {
       uint32_t bits = (strategy.isAtomic() ? 0x2 : 0x0) 
-                  | (strategy.isAutorelease() ? 0x0 : 0x1)
+                  | ((strategy.isAutorelease() && ! strategy.isCString()) ? 0x0 : 0x1)
                   | (strategy.isCopy() ? 0x4 : 0x0);
       args.add(RValue::get(Builder.getInt32(bits)),
               getContext().IntTy);      
@@ -2168,6 +2180,52 @@ CodeGenFunction::generateObjCSetterBody(const ObjCImplementationDecl *classImpl,
 
   case PropertyImplStrategy::GetSetProperty:
   case PropertyImplStrategy::SetPropertyAndExpressionGet: {
+    // @mulle-objc@ copy cstring property >
+    //
+    // a 'copy' char * property can not send -copy, the string is duplicated
+    // with the allocator of the instance instead (the runtime helper does
+    // the duplicate/free, atomically if the property is atomic)
+    //
+    if( strategy.isCString())
+    {
+      llvm::FunctionCallee setCStringPropertyFn =
+          CGM.getObjCRuntime().GetPropertySetCStringFunction();
+
+      if( ! setCStringPropertyFn)
+      {
+        CGM.ErrorUnsupported(propImpl, "Obj-C setter requiring copy of C string");
+        return;
+      }
+
+      llvm::Value *cmd = emitCmdValueForGetterSetterBody(*this, setterMethod);
+      llvm::Value *self =
+        Builder.CreateBitCast(LoadObjCSelf(), VoidPtrTy);
+      llvm::Value *ivarOffset =
+          EmitIvarOffsetAsPointerDiff(classImpl->getClassInterface(), ivar);
+      Address argAddr = GetAddrOfLocalVar(*setterMethod->param_begin());
+      QualType charPtrTy = getContext().getPointerType(getContext().CharTy);
+      llvm::Value *arg = Builder.CreateLoad(argAddr, "arg");
+      arg = Builder.CreateBitCast(arg, ConvertType(charPtrTy));
+
+      // noautorelease is always set, a char * must never be sent
+      // -autorelease
+      uint32_t bits = (strategy.isAtomic() ? 0x2 : 0x0)
+                 | 0x1
+                 | (strategy.isCopy() ? 0x4 : 0x0);
+
+      CallArgList args;
+      args.add(RValue::get(self), getContext().getObjCIdType());
+      args.add(RValue::get(cmd), getContext().getObjCSelType());
+      args.add(RValue::get(ivarOffset), getContext().getPointerDiffType());
+      args.add(RValue::get(arg), charPtrTy);
+      args.add(RValue::get(Builder.getInt32(bits)), getContext().IntTy);
+
+      CGCallee callee = CGCallee::forDirect(setCStringPropertyFn);
+      EmitCall(getTypes().arrangeBuiltinFunctionCall(getContext().VoidTy, args),
+               callee, ReturnValueSlot(), args);
+      return;
+    }
+    // @mulle-objc@ copy cstring property <
 
     llvm::FunctionCallee setOptimizedPropertyFn = nullptr;
     llvm::FunctionCallee setPropertyFn = nullptr;

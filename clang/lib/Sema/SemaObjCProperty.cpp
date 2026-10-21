@@ -771,6 +771,19 @@ ObjCPropertyDecl *SemaObjC::CreatePropertyDecl(
 
   if (Attributes & ObjCPropertyAttribute::kind_copy)
     PDecl->setPropertyAttributes(ObjCPropertyAttribute::kind_copy);
+  // @mulle-objc@ copy cstring property >
+  //
+  // 'copy' on a char * is not an object copy (the value is not retainable),
+  // instead the string is duplicated with the allocator of the instance. Set
+  // the cstring bit as well, so that codegen can emit the right setter and
+  // the right runtime property bits. The plain 'copy' bit stays set, so the
+  // signature remains ',C'.
+  //
+  if( getLangOpts().ObjCRuntime.hasMulleMetaABI() &&
+      (Attributes & ObjCPropertyAttribute::kind_copy) &&
+      T->isPointerType() && T->getPointeeType()->isCharType())
+    PDecl->setPropertyAttributes(ObjCPropertyAttribute::kind_copy_cstring);
+  // @mulle-objc@ copy cstring property <
 
   if (Attributes & ObjCPropertyAttribute::kind_unsafe_unretained)
     PDecl->setPropertyAttributes(ObjCPropertyAttribute::kind_unsafe_unretained);
@@ -1015,12 +1028,15 @@ SelectPropertyForSynthesisFromProtocols(Sema &S, SourceLocation AtLoc,
     IncompatibleType = 0,
     HasNoExpectedAttribute,
     HasUnexpectedAttribute,
-// @mulle-objc@ new property attribute container >
-    DifferentAdder,
-    DifferentRemover,
-// @mulle-objc@ new property attribute container <
     DifferentGetter,
-    DifferentSetter
+    DifferentSetter,
+// @mulle-objc@ new property attribute container >
+    // MEMO: new kinds must be appended here, as the indexes are used by the
+    //       %select{} clauses of err/warn_protocol_property_mismatch and
+    //       note_protocol_property_declare in DiagnosticSemaKinds.td
+    DifferentAdder,
+    DifferentRemover
+// @mulle-objc@ new property attribute container <
   };
   // Represents a property from another protocol that conflicts with the
   // selected declaration.
@@ -3152,8 +3168,25 @@ void SemaObjC::CheckObjCPropertyAttributes(Decl *PDecl, SourceLocation Loc,
   ObjCPropertyDecl *PropertyDecl = cast<ObjCPropertyDecl>(PDecl);
   QualType PropertyTy = PropertyDecl->getType();
 
+  // @mulle-objc@ copy cstring property >
+  //
+  // 'copy' on a char * is allowed, the string is duplicated instead of
+  // copied. But 'weak'/'retain'/'strong' still require an object type.
+  //
+  bool   isMulleCopyCString;
+
+  isMulleCopyCString = getLangOpts().ObjCRuntime.hasMulleMetaABI() &&
+                       (Attributes & ObjCPropertyAttribute::kind_copy) &&
+                       ! (Attributes & (ObjCPropertyAttribute::kind_weak |
+                                        ObjCPropertyAttribute::kind_retain |
+                                        ObjCPropertyAttribute::kind_strong)) &&
+                       PropertyTy->isPointerType() &&
+                       PropertyTy->getPointeeType()->isCharType();
+  // @mulle-objc@ copy cstring property <
+
   // Check for copy or retain on non-object types.
-  if ((Attributes &
+  if (! isMulleCopyCString &&
+      (Attributes &
        (ObjCPropertyAttribute::kind_weak | ObjCPropertyAttribute::kind_copy |
         ObjCPropertyAttribute::kind_retain |
         ObjCPropertyAttribute::kind_strong)) &&

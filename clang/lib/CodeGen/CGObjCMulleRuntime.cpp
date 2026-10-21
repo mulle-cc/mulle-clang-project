@@ -409,6 +409,30 @@ namespace {
          return CGM.CreateRuntimeFunction(FTy, "mulle_objc_object_set_property_value");
       }
 
+      // @mulle-objc@ copy cstring property >
+      llvm::FunctionCallee getSetPropertyCStringFn() {
+         CodeGen::CodeGenTypes &Types = CGM.getTypes();
+         ASTContext &Ctx = CGM.getContext();
+         // void mulle_objc_object_set_property_cstring (id, SEL, ptrdiff_t,
+         //                                               char *, int)
+         SmallVector<CanQualType,6> Params;
+         CanQualType IdType      = Ctx.getCanonicalParamType(Ctx.getObjCIdType());
+         CanQualType SelType     = Ctx.getCanonicalParamType(Ctx.getObjCSelType());
+         CanQualType CharPtrType = Ctx.getCanonicalParamType(
+                                      Ctx.getPointerType(Ctx.CharTy));
+         Params.push_back(IdType);
+         Params.push_back(SelType);
+         Params.push_back(Ctx.getPointerDiffType()->getCanonicalTypeUnqualified());
+         Params.push_back(CharPtrType);
+         Params.push_back(Ctx.IntTy);
+         llvm::FunctionType *FTy =
+         Types.GetFunctionType(Types.arrangeLLVMFunctionInfo(
+                                                             Ctx.VoidTy, FnInfoOpts::None, Params, FunctionType::ExtInfo(), {},
+                                                             RequiredArgs::All));
+         return CGM.CreateRuntimeFunction(FTy, "mulle_objc_object_set_property_cstring");
+      }
+      // @mulle-objc@ copy cstring property <
+
       llvm::FunctionCallee getContainerAddPropertyFn() {
          CodeGen::CodeGenTypes &Types = CGM.getTypes();
          ASTContext &Ctx = CGM.getContext();
@@ -1481,6 +1505,9 @@ namespace {
       llvm::FunctionCallee GetWillReadRelationshipFunction() override;
       llvm::FunctionCallee GetPropertyGetFunction() override;
       llvm::FunctionCallee GetPropertySetFunction() override;
+      // @mulle-objc@ copy cstring property >
+      llvm::FunctionCallee GetPropertySetCStringFunction() override;
+      // @mulle-objc@ copy cstring property <
       llvm::FunctionCallee GetPropertyContainerAddFunction() override;
       llvm::FunctionCallee GetPropertyContainerRemoveFunction() override;
       llvm::FunctionCallee GetOptimizedPropertySetFunction(bool atomic,
@@ -5706,7 +5733,14 @@ void  CGObjCCommonMulleRuntime::SetPropertyInfoToEmit( const ObjCPropertyDecl *P
 //   bits      |= (PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_assign)          ? 0x00002 : 0x0;
 //   bits      |= (PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_readwrite)       ? 0x00004 : 0x0;
    bits      |= (PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_retain)          ? 0x00008 : 0x0;
-   bits      |= (PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_copy)            ? 0x00010 : 0x0;
+   // @mulle-objc@ copy cstring property > 
+   // a 'copy' char * is not copied as an object (the runtime would send
+   // -copyWithAllocator: to the string) and it carries the cstring bit
+   // instead of the copy bit
+   if( ! (PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_copy_cstring))
+      bits   |= (PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_copy)            ? 0x00010 : 0x0;
+   bits      |= (PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_copy_cstring)    ? 0x200000 : 0x0;
+   // @mulle-objc@ copy cstring property < 
 //   bits      |= (PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_nullability)     ? 0x00020 : 0x0;
 //   bits      |= (PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_null_resettable) ? 0x00040 : 0x0;
    bits      |= (nullability == NullabilityKind::NonNull)                                 ? 0x00080 : 0x0;
@@ -7193,6 +7227,12 @@ llvm::FunctionCallee CGObjCMulleRuntime::GetPropertySetFunction() {
    return ObjCTypes.getSetPropertyFn();
 }
 
+// @mulle-objc@ copy cstring property >
+llvm::FunctionCallee CGObjCMulleRuntime::GetPropertySetCStringFunction() {
+   return ObjCTypes.getSetPropertyCStringFn();
+}
+// @mulle-objc@ copy cstring property <
+
 llvm::FunctionCallee CGObjCMulleRuntime::GetPropertyContainerAddFunction() {
    return ObjCTypes.getContainerAddPropertyFn();
 }
@@ -7306,10 +7346,14 @@ namespace {
     SmallVector<llvm::Value*, 20> Locals;
     llvm::DenseSet<llvm::BasicBlock*> BlocksBeforeTry;
 
-    llvm::InlineAsm *ReadHazard;
-    llvm::InlineAsm *WriteHazard;
+    // @mulle-objc@ fragile hazards: batch operands for AArch64 >
+    static constexpr unsigned MaxHazardOperands = 4;
 
-    llvm::FunctionType *GetAsmFnType();
+    SmallVector<llvm::InlineAsm*, 8> ReadHazards;
+    SmallVector<llvm::InlineAsm*, 8> WriteHazards;
+
+    llvm::FunctionType *GetAsmFnType(unsigned Offset, unsigned Count);
+    // @mulle-objc@ fragile hazards: batch operands for AArch64 <
 
     void collectLocals();
     void emitReadHazard(CGBuilderTy &Builder);
@@ -7337,59 +7381,84 @@ FragileHazards::FragileHazards(CodeGenFunction &CGF) : CGF(CGF) {
          I = CGF.CurFn->begin(), E = CGF.CurFn->end(); I != E; ++I)
     BlocksBeforeTry.insert(&*I);
 
-  llvm::FunctionType *AsmFnTy = GetAsmFnType();
-
+  // @mulle-objc@ fragile hazards: batch operands for AArch64 >
   // Create a read hazard for the allocas.  This inhibits dead-store
   // optimizations and forces the values to memory.  This hazard is
   // inserted before any 'throwing' calls in the protected scope to
   // reflect the possibility that the variables might be read from the
   // catch block if the call throws.
-  {
-    std::string Constraint;
-    for (unsigned I = 0, E = Locals.size(); I != E; ++I) {
-      if (I) Constraint += ',';
-      Constraint += "*m";
-    }
-
-    ReadHazard = llvm::InlineAsm::get(AsmFnTy, "", Constraint, true, false);
-  }
-
+  //
   // Create a write hazard for the allocas.  This inhibits folding
   // loads across the hazard.  This hazard is inserted at the
   // beginning of the catch path to reflect the possibility that the
   // variables might have been written within the protected scope.
-  {
-    std::string Constraint;
-    for (unsigned I = 0, E = Locals.size(); I != E; ++I) {
-      if (I) Constraint += ',';
-      Constraint += "=*m";
+  //
+  // Operands are emitted in batches, as a single hazard with one
+  // memory operand per local would exceed the available registers on
+  // targets with a small register file (e.g. AArch64 with ~30 locals).
+  for (unsigned I = 0, E = Locals.size(); I < E;
+       I += MaxHazardOperands) {
+    unsigned Count = E - I < MaxHazardOperands ? E - I
+                                    : MaxHazardOperands;
+    llvm::FunctionType *AsmFnTy = GetAsmFnType(I, Count);
+
+    std::string ReadConstraint;
+    std::string WriteConstraint;
+    for (unsigned J = 0; J != Count; ++J) {
+      if (J) {
+        ReadConstraint += ',';
+        WriteConstraint += ',';
+      }
+      ReadConstraint += "*m";
+      WriteConstraint += "=*m";
     }
 
-    WriteHazard = llvm::InlineAsm::get(AsmFnTy, "", Constraint, true, false);
+    ReadHazards.push_back(
+        llvm::InlineAsm::get(AsmFnTy, "", ReadConstraint, true, false));
+    WriteHazards.push_back(
+        llvm::InlineAsm::get(AsmFnTy, "", WriteConstraint, true, false));
   }
+  // @mulle-objc@ fragile hazards: batch operands for AArch64 <
 }
 
 /// Emit a write hazard at the current location.
+// @mulle-objc@ fragile hazards: batch operands for AArch64 >
 void FragileHazards::emitWriteHazard() {
   if (Locals.empty()) return;
 
-  llvm::CallInst *Call = CGF.EmitNounwindRuntimeCall(WriteHazard, Locals);
-  for (auto Pair : llvm::enumerate(Locals))
-    Call->addParamAttr(Pair.index(), llvm::Attribute::get(
-        CGF.getLLVMContext(), llvm::Attribute::ElementType,
-        cast<llvm::AllocaInst>(Pair.value())->getAllocatedType()));
+  for (unsigned I = 0, E = Locals.size(); I < E;
+       I += MaxHazardOperands) {
+    unsigned Count = E - I < MaxHazardOperands ? E - I
+                                    : MaxHazardOperands;
+    llvm::ArrayRef<llvm::Value*> Chunk(Locals.data() + I, Count);
+    llvm::CallInst *Call = CGF.EmitNounwindRuntimeCall(
+        WriteHazards[I / MaxHazardOperands], Chunk);
+    for (unsigned J = 0; J != Count; ++J)
+      Call->addParamAttr(J, llvm::Attribute::get(
+          CGF.getLLVMContext(), llvm::Attribute::ElementType,
+          cast<llvm::AllocaInst>(Chunk[J])->getAllocatedType()));
+  }
 }
 
 void FragileHazards::emitReadHazard(CGBuilderTy &Builder) {
   assert(!Locals.empty());
-  llvm::CallInst *call = Builder.CreateCall(ReadHazard, Locals);
-  call->setDoesNotThrow();
-  call->setCallingConv(CGF.getRuntimeCC());
-  for (auto Pair : llvm::enumerate(Locals))
-    call->addParamAttr(Pair.index(), llvm::Attribute::get(
-        Builder.getContext(), llvm::Attribute::ElementType,
-        cast<llvm::AllocaInst>(Pair.value())->getAllocatedType()));
+
+  for (unsigned I = 0, E = Locals.size(); I < E;
+       I += MaxHazardOperands) {
+    unsigned Count = E - I < MaxHazardOperands ? E - I
+                                    : MaxHazardOperands;
+    llvm::ArrayRef<llvm::Value*> Chunk(Locals.data() + I, Count);
+    llvm::CallInst *call = Builder.CreateCall(
+        ReadHazards[I / MaxHazardOperands], Chunk);
+    call->setDoesNotThrow();
+    call->setCallingConv(CGF.getRuntimeCC());
+    for (unsigned J = 0; J != Count; ++J)
+      call->addParamAttr(J, llvm::Attribute::get(
+          Builder.getContext(), llvm::Attribute::ElementType,
+          cast<llvm::AllocaInst>(Chunk[J])->getAllocatedType()));
+  }
 }
+// @mulle-objc@ fragile hazards: batch operands for AArch64 <
 
 /// Emit read hazards in all the protected blocks, i.e. all the blocks
 /// which have been inserted since the beginning of the try.
@@ -7451,12 +7520,15 @@ void FragileHazards::collectLocals() {
       Locals.push_back(&*I);
 }
 
-llvm::FunctionType *FragileHazards::GetAsmFnType() {
-  SmallVector<llvm::Type *, 16> tys(Locals.size());
-  for (unsigned i = 0, e = Locals.size(); i != e; ++i)
-    tys[i] = Locals[i]->getType();
+// @mulle-objc@ fragile hazards: batch operands for AArch64 >
+llvm::FunctionType *FragileHazards::GetAsmFnType(unsigned Offset,
+                                                unsigned Count) {
+  SmallVector<llvm::Type *, 16> tys(Count);
+  for (unsigned i = 0; i != Count; ++i)
+    tys[i] = Locals[Offset + i]->getType();
   return llvm::FunctionType::get(CGF.VoidTy, tys, false);
 }
+// @mulle-objc@ fragile hazards: batch operands for AArch64 <
 
 
 #pragma mark - Objective-C setjmp-longjmp (sjlj) Exception Handling

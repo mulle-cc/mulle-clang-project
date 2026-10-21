@@ -570,6 +570,14 @@ CodeGen::RValue  CGObjCRuntime::EmitFastEnumeratorCall( CodeGen::CodeGenFunction
 // @mulle-objc@ possibly unused function <
 
 
+// @mulle-objc@ copy cstring property >>>
+/// Return the runtime function for setting 'copy' C string properties.
+llvm::FunctionCallee  CGObjCRuntime::GetPropertySetCStringFunction()
+{
+   return( 0);
+}
+// @mulle-objc@ copy cstring property <<<
+
 // @mulle-objc@ new property attributes container, observable >>>
 llvm::FunctionCallee CGObjCRuntime::GetWillChangeFunction()
 {

@@ -1322,7 +1322,11 @@ def warn_property_types_are_incompatible : Warning<
   InGroup<DiagGroup<"incompatible-property-type">>;
 def warn_protocol_property_mismatch : Warning<
   "property %select{of type %1|with attribute '%1'|without attribute '%1'|with "
-  "getter %1|with setter %1}0 was selected for synthesis">,
+  "getter %1|with setter %1"
+// @mulle-objc@ new property attribute container >
+  "|with adder %1|with remover %1"
+// @mulle-objc@ new property attribute container <
+  "}0 was selected for synthesis">,
   InGroup<DiagGroup<"protocol-property-synthesis-ambiguity">>;
 def err_protocol_property_mismatch: Error<warn_protocol_property_mismatch.Summary>;
 def err_undef_interface : Error<"cannot find interface declaration for %0">;
@@ -1649,7 +1653,11 @@ def note_property_declare : Note<
 def note_protocol_property_declare : Note<
   "it could also be property "
   "%select{of type %1|without attribute '%1'|with attribute '%1'|with getter "
-  "%1|with setter %1}0 declared here">;
+  "%1|with setter %1"
+// @mulle-objc@ new property attribute container >
+  "|with adder %1|with remover %1"
+// @mulle-objc@ new property attribute container <
+  "}0 declared here">;
 def note_property_synthesize : Note<
   "property synthesized here">;
 def err_synthesize_category_decl : Error<

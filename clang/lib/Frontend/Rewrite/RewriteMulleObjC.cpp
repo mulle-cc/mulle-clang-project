@@ -148,6 +148,69 @@ public:
 };
 // @mulle-objc@ inline header rewriting <
 
+// @mulle-objc@ copy cstring property >
+//
+// Emit the '.bits' initializer of a property for the C output.
+//
+// Only the cstring bit is emitted, plus setterclear: dealloc then calls this
+// property's own setter with NULL, which the emitted cstring setter honours
+// by freeing the duplicate. The other bits of codegen are left out because
+// the synthesized C accessor stubs plainly assign:
+//
+//   - 'copy' (0x10) routes the property through NSCopyingWithAllocator's
+//     walk, which for now clears the source ivar and never writes back,
+//   - 'autoreleaseclear' (0x20000) is only reached when there is no setter
+//     and would autorelease a value that the stub never retained (readonly
+//     retaining object properties).
+//
+static std::string
+MulleObjCPropertyBitsInitializer( const ObjCPropertyDecl *PD, uint32_t setterId)
+{
+  std::string   S;
+  uint32_t      bits;
+
+  if( ! (PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_copy_cstring))
+    return S;
+
+  bits = 0x200000;  // _mulle_objc_property_cstring
+
+  // release via the setter is possible
+  // (0x10000 is _mulle_objc_property_setterclear)
+  //
+  if( setterId && PD->getType()->getNullability() != NullabilityKind::NonNull)
+    bits |= 0x10000;
+
+  llvm::raw_string_ostream L(S);
+  L << ",\n           .bits       = 0x";
+  L.write_hex(bits);
+  L << "U";
+  return S;
+}
+// @mulle-objc@ copy cstring property <
+
+
+// @mulle-objc@ nil/NULL message argument >
+//
+// A nil/NULL message argument expands from a macro, so its rewritten text
+// comes out empty. Emit a '0' initializer instead, because an empty one is
+// invalid C ('&(T){ }' is rejected by e.g. tcc).
+//
+static std::string
+MulleObjCRewrittenMessageArgument( Rewriter &Rewrite, const Expr *Arg, ASTContext &Context)
+{
+  std::string   S;
+
+  S = Rewrite.getRewrittenText( Arg->getSourceRange());
+  if( ! S.empty())
+    return S;
+
+  if( Arg->isNullPointerConstant( Context, Expr::NPC_ValueDependentIsNull))
+    return "0";
+  return S;
+}
+// @mulle-objc@ nil/NULL message argument <
+
+
 class RewriteMulleObjC : public ASTConsumer {
   Rewriter                    Rewrite;
   DiagnosticsEngine          &Diags;
@@ -1056,7 +1119,23 @@ void RewriteMulleObjC::RewriteImplementationDecl(ObjCImplementationDecl *D) {
       if (M->getSelector().getNumArgs() == 0)
         FOS << "  return (void *)(intptr_t) self->" << IVarName << ";\n}\n";
       else
-        FOS << "  self->" << IVarName << " = *(" << IVarType << " *)_param;\n  return NULL;\n}\n";
+      {
+        // @mulle-objc@ copy cstring property >
+        //
+        // a 'copy' char * is not an object, the runtime duplicates the
+        // string with the allocator of the instance instead
+        //
+        if( PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_copy_cstring)
+          FOS << "  mulle_objc_object_set_property_cstring( self, _cmd,\n"
+              << "                                          (ptrdiff_t) ((char *)"
+              << " &self->" << IVarName << " - (char *) self),\n"
+              << "                                          (char *) *(void **) _param,\n"
+              << "                                          0x5);\n"
+              << "  return NULL;\n}\n";
+        else
+        // @mulle-objc@ copy cstring property <
+          FOS << "  self->" << IVarName << " = *(" << IVarType << " *)_param;\n  return NULL;\n}\n";
+      }
       Rewrite.InsertTextBefore(D->getAtStartLoc(), Fn);
     // @mulle-objc@ dependency directive >
     } else if (M->isSynthesizedDependencies()) {
@@ -1840,7 +1919,7 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
       OS << "({ " << retType << " " << rName << "; mulle_metaabi_object_call( &" << rName
          << ", " << Receiver << ", " << HashStr;
       for (unsigned i = 0; i < NumArgs; ++i)
-        OS << ", " << Rewrite.getRewrittenText(E->getArg(i)->getSourceRange());
+        OS << ", " << MulleObjCRewrittenMessageArgument(Rewrite, E->getArg(i), *Context);
       OS << "); " << rName << "; })";
       ReplaceText(E->getSourceRange(), OS.str());
       return;
@@ -1867,7 +1946,7 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
       OS << " = { .v = { ";
       for (unsigned i = 0; i < NumArgs; ++i) {
         if (i) OS << ", ";
-        OS << Rewrite.getRewrittenText(E->getArg(i)->getSourceRange());
+        OS << MulleObjCRewrittenMessageArgument(Rewrite, E->getArg(i), *Context);
       }
       OS << " } }";
     }
@@ -1904,7 +1983,7 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
       OS << "&" << rName << ", ";
     OS << Receiver << ", " << HashStr;
     for (unsigned i = 0; i < NumArgs; ++i)
-      OS << ", " << Rewrite.getRewrittenText(E->getArg(i)->getSourceRange());
+      OS << ", " << MulleObjCRewrittenMessageArgument(Rewrite, E->getArg(i), *Context);
     OS << "); ";
     if (!isVoid) {
       if (isPtr)
@@ -1972,7 +2051,7 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
     buildCall("NULL");
   } else if (NumArgs == 1) {
     QualType ArgTy = E->getArg(0)->getType();
-    std::string ArgText = Rewrite.getRewrittenText(E->getArg(0)->getSourceRange());
+    std::string ArgText = MulleObjCRewrittenMessageArgument(Rewrite, E->getArg(0), *Context);
     if (ArgTy->isRecordType()) {
       // Struct/union: use a named temp to avoid compound-literal field-init confusion
       static unsigned TmpCount = 0;
@@ -2009,7 +2088,7 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
     OS << "({ " << structType << " " << tmpName << " = { ";
     for (unsigned i = 0; i < NumArgs; ++i) {
       if (i) OS << ", ";
-      OS << Rewrite.getRewrittenText(E->getArg(i)->getSourceRange());
+      OS << MulleObjCRewrittenMessageArgument(Rewrite, E->getArg(i), *Context);
     }
     OS << " }; ";
     // Multi-arg is always passed by pointer to the combined struct (never tiny-packed).
@@ -2530,7 +2609,7 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
         L.write_hex(getterId);
         L << "U,\n           .setter     = (mulle_objc_methodid_t) 0x";
         L.write_hex(setterId);
-        L << "U },\n";
+        L << "U" << MulleObjCPropertyBitsInitializer(PD, setterId) << " },\n";
       }
       L << "      }\n   }";
       return S;
@@ -2725,7 +2804,7 @@ std::string RewriteMulleObjC::EmitLoadMixinList() {
         L.write_hex(getterId);
         L << "U,\n           .setter     = (mulle_objc_methodid_t) 0x";
         L.write_hex(setterId);
-        L << "U },\n";
+        L << "U" << MulleObjCPropertyBitsInitializer(PD, setterId) << " },\n";
       }
       L << "      }\n   }";
       return S;
@@ -2926,7 +3005,7 @@ std::string RewriteMulleObjC::EmitLoadCategoryList() {
         L.write_hex(getterId);
         L << "U,\n           .setter     = (mulle_objc_methodid_t) 0x";
         L.write_hex(setterId);
-        L << "U },\n";
+        L << "U" << MulleObjCPropertyBitsInitializer(PD, setterId) << " },\n";
       }
       L << "      }\n   }";
       return S;
