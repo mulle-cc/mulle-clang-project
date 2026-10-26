@@ -2040,6 +2040,20 @@ static QualType getBaseMessageSendResultType(Sema &S,
 
   ASTContext &Context = S.Context;
 
+  // @mulle-objc@ class interface: instancetype of class-side receiver >
+  // Messages to self in + methods have a class-side interface receiver. A
+  // related result type denotes the instance side of that class.
+  if (ReceiverType->isObjCObjectPointerType()) {
+    if (const auto *OPT = ReceiverType->getAs<ObjCObjectPointerType>()) {
+      if (const ObjCInterfaceDecl *ID = OPT->getInterfaceDecl()) {
+        if (ID->isClassInterface() &&
+            ID->getInstanceInterfaceDecl())
+          ReceiverType = Context.getObjCObjectPointerType(
+              Context.getObjCInterfaceType(ID->getInstanceInterfaceDecl()));
+      }
+    }
+  }
+  // @mulle-objc@ class interface: instancetype of class-side receiver <
   // Local function that transfers the nullability of the method's
   // result type to the returned result.
   auto transferNullability = [&](QualType type) -> QualType {

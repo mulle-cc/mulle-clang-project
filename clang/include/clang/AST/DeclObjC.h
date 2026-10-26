@@ -1379,6 +1379,18 @@ class ObjCInterfaceDecl : public ObjCContainerDecl
   bool IsMixinDecl = false;
   // @mulle-objc@ mixin decl bit <
 
+  // @mulle-objc@ class interface: class-side ObjCInterfaceDecl >
+  /// Companion interface describing the class side of a Mulle class.
+  /// For an instance interface this points at the class-side interface.
+  /// For the class-side interface itself this is null.
+  ObjCInterfaceDecl *ClassInterface = nullptr;
+
+  /// For a class-side interface, the original instance interface.
+  ObjCInterfaceDecl *InstanceInterface = nullptr;
+
+  /// True if this interface describes the class side of a Mulle class.
+  bool IsClassInterface = false;
+  // @mulle-objc@ class interface: class-side ObjCInterfaceDecl <
   ObjCInterfaceDecl(const ASTContext &C, DeclContext *DC, SourceLocation AtLoc,
                     const IdentifierInfo *Id, ObjCTypeParamList *typeParamList,
                     SourceLocation CLoc, ObjCInterfaceDecl *PrevDecl,
@@ -1467,6 +1479,20 @@ public:
   bool isMixin() const { return IsMixinDecl; }
   void setMixin(bool V = true) { IsMixinDecl = V; }
   // @mulle-objc@ mixin bit <
+  // @mulle-objc@ class interface: class-side ObjCInterfaceDecl >
+  ObjCInterfaceDecl *getClassInterfaceDecl() const { return ClassInterface; }
+  void setClassInterfaceDecl(ObjCInterfaceDecl *ID) { ClassInterface = ID; }
+
+  ObjCInterfaceDecl *getInstanceInterfaceDecl() const {
+    return InstanceInterface;
+  }
+  void setInstanceInterfaceDecl(ObjCInterfaceDecl *ID) {
+    InstanceInterface = ID;
+  }
+
+  bool isClassInterface() const { return IsClassInterface; }
+  void setIsClassInterface(bool V = true) { IsClassInterface = V; }
+  // @mulle-objc@ class interface: class-side ObjCInterfaceDecl <
   bool declaresOrInheritsDesignatedInitializers() const {
     return hasDesignatedInitializers() || inheritsDesignatedInitializers();
   }

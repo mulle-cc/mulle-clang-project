@@ -6031,6 +6031,26 @@ static uint64_t ComputeClassIvarLayout(
    return Offset;
 }
 
+// @mulle-objc@ class interface: classpair ivar base >
+// Class-side ivars are laid out relative to the classpair's infraclass field.
+static uint64_t ComputeMulleClasspairIvarBase(CodeGen::CodeGenModule &CGM) {
+   for (auto *D : CGM.getContext().getTranslationUnitDecl()->decls()) {
+      auto *TD = dyn_cast<TagDecl>(D);
+      if (!TD || TD->getName() != "_mulle_objc_classpair" ||
+          !TD->isCompleteDefinition())
+         continue;
+
+      QualType ClasspairTy =
+         CGM.getContext().getTypeDeclType(cast<TypeDecl>(TD));
+      uint64_t ClasspairSize = CGM.getContext().getTypeSize(ClasspairTy) / 8;
+      if (RecordDecl *RD = dyn_cast<RecordDecl>(TD))
+         for (FieldDecl *FD : RD->fields())
+            if (FD->getName() == "infraclass")
+               return ClasspairSize - CGM.getContext().getFieldOffset(FD) / 8;
+   }
+   return 0;
+}
+// @mulle-objc@ class interface: classpair ivar base <
 void CGObjCMulleRuntime::GenerateClass(const ObjCImplementationDecl *ID) {
 
    std::string ClassName = ID->getNameAsString();
@@ -8147,6 +8167,10 @@ llvm::Value *CGObjCMulleRuntime::EmitIvarOffset(CodeGen::CodeGenFunction &CGF,
                                        const ObjCInterfaceDecl *Interface,
                                        const ObjCIvarDecl *Ivar) {
   uint64_t Offset = ComputeIvarBaseOffset(CGM, Interface, Ivar);
+  // @mulle-objc@ class interface: classpair ivar base >
+  if (Interface->isClassInterface())
+    Offset += ComputeMulleClasspairIvarBase(CGM);
+  // @mulle-objc@ class interface: classpair ivar base <
   return llvm::ConstantInt::get(
     CGM.getTypes().ConvertType(CGM.getContext().IntTy),
     Offset);

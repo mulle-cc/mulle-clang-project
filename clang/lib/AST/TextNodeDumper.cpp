@@ -3129,6 +3129,12 @@ void TextNodeDumper::VisitObjCInterfaceDecl(const ObjCInterfaceDecl *D) {
   dumpName(D);
   dumpDeclRef(D->getSuperClass(), "super");
 
+  // @mulle-objc@ class interface: class-side ObjCInterfaceDecl >
+  dumpDeclRef(D->getClassInterfaceDecl(), "class-interface");
+  dumpDeclRef(D->getInstanceInterfaceDecl(), "instance-interface");
+  if (D->isClassInterface())
+    OS << " class-interface";
+  // @mulle-objc@ class interface: class-side ObjCInterfaceDecl <
   dumpDeclRef(D->getImplementation());
   for (const auto *Child : D->protocols())
     dumpDeclRef(Child);

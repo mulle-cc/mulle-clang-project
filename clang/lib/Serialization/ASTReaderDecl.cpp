@@ -1308,6 +1308,13 @@ void ASTDeclReader::VisitObjCInterfaceDecl(ObjCInterfaceDecl *ID) {
   mergeRedeclarable(ID, Redecl);
 
   ID->TypeParamList = ReadObjCTypeParamList();
+  // @mulle-objc@ class interface: class-side ObjCInterfaceDecl >
+  ID->setClassInterfaceDecl(
+      dyn_cast_or_null<ObjCInterfaceDecl>(Record.readDeclRef()));
+  ID->setInstanceInterfaceDecl(
+      dyn_cast_or_null<ObjCInterfaceDecl>(Record.readDeclRef()));
+  ID->setIsClassInterface(Record.readInt());
+  // @mulle-objc@ class interface: class-side ObjCInterfaceDecl <
   if (Record.readInt()) {
     // Read the definition.
     ID->allocateDefinitionData();

@@ -725,6 +725,10 @@ private:
   uint32_t    MethodBits(const ObjCMethodDecl *M);
   std::string PrintType(QualType T);
   std::string ObjCEncodeType(QualType T);
+  // @mulle-objc@ class interface: class ivar access >
+  uint64_t    ClassIvarOffset(const ObjCInterfaceDecl *ClassInterface,
+                              const ObjCIvarDecl *Ivar);
+  // @mulle-objc@ class interface: class ivar access <
 
   // ObjC expression/statement handlers
   void RewriteReturnStmt(ReturnStmt *S);
@@ -950,6 +954,26 @@ void RewriteMulleObjC::RewriteStmt(Stmt *S) {
   else if (auto *FE = dyn_cast<ObjCForCollectionStmt>(S))
     RewriteForCollectionStmt(FE);
   else if (auto *IV = dyn_cast<ObjCIvarRefExpr>(S)) {
+    // @mulle-objc@ class interface: class ivar access >
+    if (InMethod && CurrentMethod && CurrentMethod->isClassMethod()) {
+      ObjCInterfaceDecl *ClassInterface =
+          CurrentMethod->getClassInterface()
+              ? CurrentMethod->getClassInterface()->getClassInterfaceDecl()
+              : nullptr;
+      const ObjCIvarDecl *Ivar = IV->getDecl();
+      if (ClassInterface && Ivar &&
+          Ivar->getContainingInterface() == ClassInterface) {
+        std::string TypeName = PrintType(Ivar->getType());
+        uint64_t Offset = ClassIvarOffset(ClassInterface, Ivar);
+        std::string R = "(*( " + TypeName +
+            " *) ((char *) self + MULLE_OBJC_CLASSPAIR_IVAR_BASE + " +
+            std::to_string(Offset) + "))";
+        Rewrite.ReplaceText(IV->getSourceRange().getBegin(),
+            Rewrite.getRangeSize(IV->getSourceRange()), R);
+        return;
+      }
+    }
+    // @mulle-objc@ class interface: class ivar access <
     // bare ivar access -> self->ivar
     std::string R = "self->" + IV->getDecl()->getNameAsString();
     Rewrite.ReplaceText(IV->getSourceRange().getBegin(),
@@ -981,6 +1005,16 @@ void RewriteMulleObjC::RewriteInterfaceDecl(ObjCInterfaceDecl *D) {
   // Own ivars as flat token list for the macro value
   std::string OwnIvars;
   for (auto *IV : D->ivars()) {
+    // @mulle-objc@ class interface: class property ivars are classpair storage >
+    bool IsClassPropertyIvar = false;
+    for (auto *PD : D->class_properties())
+      if (PD->getPropertyIvarDecl() == IV) {
+        IsClassPropertyIvar = true;
+        break;
+      }
+    if (IsClassPropertyIvar)
+      continue;
+    // @mulle-objc@ class interface: class property ivars are classpair storage <
     QualType T = IV->getType();
     std::string ivarName = IV->getNameAsString();
     // For array types, emit "base_type name[N]" not "base_type[N] name"
@@ -1341,6 +1375,31 @@ std::string RewriteMulleObjC::PrintType(QualType T) {
   return OS.str();
 }
 
+// @mulle-objc@ class interface: class ivar access >
+uint64_t
+RewriteMulleObjC::ClassIvarOffset(const ObjCInterfaceDecl *ClassInterface,
+                                  const ObjCIvarDecl *Ivar) {
+  std::vector<const ObjCInterfaceDecl *> Hierarchy;
+  for (const ObjCInterfaceDecl *C = ClassInterface; C; C = C->getSuperClass())
+    Hierarchy.push_back(C);
+  std::reverse(Hierarchy.begin(), Hierarchy.end());
+
+  uint64_t Offset = 0;
+  for (const ObjCInterfaceDecl *C : Hierarchy) {
+    for (const ObjCPropertyDecl *PD : C->properties()) {
+      uint64_t Align =
+         Context->getTypeAlignInChars(PD->getType()).getQuantity();
+      if (Align == 0)
+        Align = 1;
+      Offset = (Offset + Align - 1) / Align * Align;
+      if (PD->getPropertyIvarDecl() == Ivar)
+        return Offset;
+      Offset += Context->getTypeSizeInChars(PD->getType()).getQuantity();
+    }
+  }
+  return 0;
+}
+// @mulle-objc@ class interface: class ivar access <
 // ---------------------------------------------------------------------------
 // Rewrite a single method to a C function
 // ---------------------------------------------------------------------------
@@ -2410,9 +2469,19 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
     uint32_t superIvarHash  = Super ? MulleObjCUniqueIdHashForString(
         Super->getIvarHashString(*Context)) : 0;
 
+    // @mulle-objc@ class interface: class property ivars are classpair storage >
     std::vector<ObjCIvarDecl *> OwnIvars;
-    for (auto *IV : ID->ivars())
-      OwnIvars.push_back(IV);
+    for (auto *IV : ID->ivars()) {
+      bool IsClassPropertyIvar = false;
+      for (auto *PD : ID->class_properties())
+        if (PD->getPropertyIvarDecl() == IV) {
+          IsClassPropertyIvar = true;
+          break;
+        }
+      if (!IsClassPropertyIvar)
+        OwnIvars.push_back(IV);
+    }
+    // @mulle-objc@ class interface: class property ivars are classpair storage <
     std::vector<ObjCMethodDecl *> IMethods, CMethods;
     for (auto *M : D->methods())
       (M->isInstanceMethod() ? IMethods : CMethods).push_back(M);
@@ -2425,6 +2494,102 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
     std::sort(IMethods.begin(), IMethods.end(), sortMethods);
     std::sort(CMethods.begin(), CMethods.end(), sortMethods);
 
+    // @mulle-objc@ class interface: class property layout and accessors >
+    struct SynthMethod { std::string sel; std::string sig; std::string cname; uint32_t bits; };
+
+    struct ClassIvarEntry {
+      ObjCPropertyDecl *PD;
+      uint64_t Offset;
+    };
+    std::vector<ClassIvarEntry> OwnClassIvars;
+    uint64_t ClassInstanceSize = 0;
+    {
+      std::vector<ObjCInterfaceDecl *> Hierarchy;
+      for (ObjCInterfaceDecl *C = ID; C; C = C->getSuperClass())
+        Hierarchy.push_back(C);
+      std::reverse(Hierarchy.begin(), Hierarchy.end());
+
+      for (ObjCInterfaceDecl *C : Hierarchy) {
+        for (ObjCPropertyDecl *PD : C->class_properties()) {
+          uint64_t Align =
+             Context->getTypeAlignInChars(PD->getType()).getQuantity();
+          if (Align == 0)
+            Align = 1;
+          ClassInstanceSize =
+             (ClassInstanceSize + Align - 1) / Align * Align;
+          if (C == ID)
+            OwnClassIvars.push_back({PD, ClassInstanceSize});
+          ClassInstanceSize +=
+             Context->getTypeSizeInChars(PD->getType()).getQuantity();
+        }
+      }
+    }
+
+    std::vector<SynthMethod> ExtraCMethods;
+    std::string ClassPropertyFns;
+    llvm::raw_string_ostream CProps(ClassPropertyFns);
+    for (auto &Entry : OwnClassIvars) {
+      ObjCPropertyDecl *PD = Entry.PD;
+      uint64_t Offset = Entry.Offset;
+      std::string TypeName = PrintType(PD->getType());
+      std::string TypeEnc;
+      Context->getObjCEncodingForType(PD->getType(), TypeEnc);
+
+      auto MakeCName = [&](Selector Sel) {
+        std::string Name = ClassName + "_cm_";
+        std::string S = Sel.getAsString();
+        for (char &Ch : S)
+          if (Ch == ':')
+            Ch = '_';
+        Name += S;
+        return Name;
+      };
+
+      Selector GetterSel = PD->getGetterName();
+      if (!D->getClassMethod(GetterSel)) {
+        std::string CName = MakeCName(GetterSel);
+        CProps << "static void *" << CName
+               << "(void *self, mulle_objc_methodid_t _cmd, void *_param)\n"
+               << "{\n"
+               << "   " << TypeName << " *p;\n"
+               << "   " << TypeName << " v;\n"
+               << "   mulle_objc_infraclass_lock_classproperty( self);\n"
+               << "   p = (" << TypeName
+               << " *) ((char *) self + MULLE_OBJC_CLASSPAIR_IVAR_BASE + "
+               << Offset << ");\n"
+               << "   v = *p;\n"
+               << "   mulle_objc_infraclass_unlock_classproperty( self);\n";
+        if (PD->getType()->isIntegerType())
+          CProps << "   return( (void *) (intptr_t) v);\n";
+        else if (PD->getType()->hasPointerRepresentation())
+          CProps << "   return( (void *) v);\n";
+        else
+          CProps << "   return( *((void **) &v));\n";
+        CProps << "}\n\n";
+        ExtraCMethods.push_back({GetterSel.getAsString(),
+                                 TypeEnc + "16@0:8", CName, 0x00400000});
+      }
+
+      if (!PD->isReadOnly() && !D->getClassMethod(PD->getSetterName())) {
+        Selector SetterSel = PD->getSetterName();
+        std::string CName = MakeCName(SetterSel);
+        CProps << "static void *" << CName
+               << "(void *self, mulle_objc_methodid_t _cmd, void *_param)\n"
+               << "{\n"
+               << "   " << TypeName << " *p;\n"
+               << "   mulle_objc_infraclass_lock_classproperty( self);\n"
+               << "   p = (" << TypeName
+               << " *) ((char *) self + MULLE_OBJC_CLASSPAIR_IVAR_BASE + "
+               << Offset << ");\n"
+               << "   *p = *(" << TypeName << " *) _param;\n"
+               << "   mulle_objc_infraclass_unlock_classproperty( self);\n"
+               << "   return( 0);\n"
+               << "}\n\n";
+        ExtraCMethods.push_back({SetterSel.getAsString(),
+                                 "v20@0:8" + TypeEnc + "16", CName, 0x01400000});
+      }
+    }
+    // @mulle-objc@ class interface: class property layout and accessors <
     // Helper: compute method descriptor bits (mirrors CGObjCMulleRuntime)
     // @mulle-objc@ method bits >
     // (calls MethodBits member function)
@@ -2459,8 +2624,33 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
       return S;
     };
 
+    // @mulle-objc@ class interface: class variable ivar list >
+    auto EmitClassIvarList = [&]() -> std::string {
+      if (OwnClassIvars.empty()) return "0";
+      std::string S;
+      llvm::raw_string_ostream L(S);
+      L << "(struct _mulle_objc_ivarlist *) &(struct { unsigned int n_ivars; struct _mulle_objc_ivar ivars["
+        << OwnClassIvars.size() << "]; }){\n"
+        << "      .n_ivars = " << OwnClassIvars.size() << ",\n"
+        << "      .ivars   =\n      {\n";
+      for (auto &Entry : OwnClassIvars) {
+        ObjCPropertyDecl *PD = Entry.PD;
+        std::string IvarName = "_" + PD->getNameAsString();
+        std::string IvarEnc  = ObjCEncodeType(PD->getType());
+        uint32_t IvarId =
+            MulleObjCUniqueIdHashForString(IvarName);
+        L << "         { .descriptor = { .ivarid    = (mulle_objc_ivarid_t) 0x";
+        L.write_hex(IvarId);
+        L << "U,\n"
+          << "                           .name      = \"" << IvarName << "\",\n"
+          << "                           .signature = \"" << IvarEnc << "\" },\n"
+          << "           .offset    = (int) " << Entry.Offset << " },\n";
+      }
+      L << "      }\n   }";
+      return S;
+    };
+    // @mulle-objc@ class interface: class variable ivar list <
     // Helper: emit method list as compound literal (or "0")
-    struct SynthMethod { std::string sel; std::string sig; std::string cname; uint32_t bits; };
     auto EmitMethodListInline = [&](const std::vector<ObjCMethodDecl *> &Methods,
                                     uint32_t catId,
                                     const std::vector<SynthMethod> &Extra = {}) -> std::string {
@@ -2581,9 +2771,14 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
     };
 
     // Helper: emit property list as compound literal (or "0")
-    auto EmitPropList = [&]() -> std::string {
-      SmallVector<ObjCPropertyDecl *, 8> Props(ID->instance_properties());
+    // @mulle-objc@ class interface: class property list >
+    auto EmitPropList = [&](bool IsClassProperty) -> std::string {
+      SmallVector<ObjCPropertyDecl *, 8> Props;
+      for (auto *PD : ID->properties())
+        if (PD->isClassProperty() == IsClassProperty)
+          Props.push_back(PD);
       if (Props.empty()) return "0";
+    // @mulle-objc@ class interface: class property list <
       std::string S;
       llvm::raw_string_ostream L(S);
       L << "(struct _mulle_objc_propertylist *) &(struct { unsigned int n_properties; struct _mulle_objc_property properties["
@@ -2615,6 +2810,9 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
       return S;
     };
 
+    // @mulle-objc@ class interface: class property accessors >
+    OS << ClassPropertyFns;
+    // @mulle-objc@ class interface: class property accessors <
     // --- loadclass struct (new field order: base fields first) ---
     OS << "static struct _mulle_objc_loadclass " << VarBase
        << (LangOpts.ObjCNoAsmNames ? "" : " __asm__(\"\\\"" + VarAsmName + "\\\"\")")
@@ -2623,10 +2821,13 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
        << "      .classid          = (mulle_objc_classid_t) 0x"; OS.write_hex(classId);
     OS << "U,\n"
        << "      .classname        = \"" << ClassName << "\",\n"
-       << "      .classmethods     = " << EmitMethodListInline(CMethods, 0) << ",\n"
+       // @mulle-objc@ class interface: emit class-side methods and properties >
+       << "      .classmethods     = "
+       << EmitMethodListInline(CMethods, 0, ExtraCMethods) << ",\n"
        << "      .instancemethods  = " << EmitMethodListInline(IMethods, 0) << ",\n"
-       << "      .classproperties  = 0,\n"
-       << "      .properties       = " << EmitPropList() << ",\n"
+       << "      .classproperties  = " << EmitPropList(true) << ",\n"
+       << "      .properties       = " << EmitPropList(false) << ",\n"
+       // @mulle-objc@ class interface: emit class-side methods and properties <
        << "      .protocols        = " << EmitProtoList() << ",\n"
        // @mulle-objc@ origin >
        << "#ifndef __OPTIMIZE__\n"
@@ -2647,9 +2848,11 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
        // @mulle-objc@ use OBJC_CLASS_ prefix for class typedef >
        << "   .instancesize     = " << (OwnIvars.empty() ? "0" : "(int) sizeof(OBJC_CLASS_" + ClassName + ")") << ",\n"
        // @mulle-objc@ use OBJC_CLASS_ prefix for class typedef <
-       << "   .classinstancesize = 0,\n"
+       // @mulle-objc@ class interface: emit class-side storage >
+       << "   .classinstancesize = (int) " << ClassInstanceSize << ",\n"
        << "   .instancevariables = " << EmitIvarList() << ",\n"
-       << "   .classvariables = 0,\n"
+       << "   .classvariables = " << EmitClassIvarList() << ",\n"
+       // @mulle-objc@ class interface: emit class-side storage <
        << "   .mixinids = " << EmitMixinIds() << "\n"
        << "};\n";
   }

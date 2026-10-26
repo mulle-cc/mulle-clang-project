@@ -1034,6 +1034,11 @@ void ASTDeclWriter::VisitObjCInterfaceDecl(ObjCInterfaceDecl *D) {
   Record.AddTypeRef(QualType(D->getTypeForDecl(), 0));
   AddObjCTypeParamList(D->TypeParamList);
 
+  // @mulle-objc@ class interface: class-side ObjCInterfaceDecl >
+  Record.AddDeclRef(D->getClassInterfaceDecl());
+  Record.AddDeclRef(D->getInstanceInterfaceDecl());
+  Record.push_back(D->isClassInterface());
+  // @mulle-objc@ class interface: class-side ObjCInterfaceDecl <
   Record.push_back(D->isThisDeclarationADefinition());
   if (D->isThisDeclarationADefinition()) {
     // Write the DefinitionData

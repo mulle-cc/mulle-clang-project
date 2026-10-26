@@ -363,6 +363,160 @@ HasExplicitOwnershipAttr(Sema &S, ParmVarDecl *Param) {
   return !T.getLocalQualifiers().hasObjCLifetime();
 }
 
+// @mulle-objc@ class interface: class-side ObjCInterfaceDecl >
+static ObjCInterfaceDecl *EnsureMulleClassInterface(Sema &SemaRef,
+                                                    ObjCInterfaceDecl *IFace) {
+  if (!IFace || IFace->isClassInterface())
+    return IFace;
+
+  if (ObjCInterfaceDecl *Existing = IFace->getClassInterfaceDecl())
+    return Existing;
+
+  ASTContext &Context = SemaRef.getASTContext();
+  std::string Name = "__";
+  Name += IFace->getNameAsString();
+  Name += "_class";
+  IdentifierInfo *II = &Context.Idents.get(Name);
+
+  ObjCInterfaceDecl *ClassInterface = ObjCInterfaceDecl::Create(
+      Context, Context.getTranslationUnitDecl(), SourceLocation(), II,
+      /*typeParamList=*/nullptr, /*PrevDecl=*/nullptr, SourceLocation(),
+      /*isInternal=*/true);
+  ClassInterface->startDefinition();
+  ClassInterface->setIsClassInterface(true);
+  ClassInterface->setInstanceInterfaceDecl(IFace);
+  ClassInterface->setEndOfDefinitionLoc(IFace->getLocation());
+  IFace->setClassInterfaceDecl(ClassInterface);
+
+  if (ObjCInterfaceDecl *Super = IFace->getSuperClass()) {
+    ObjCInterfaceDecl *SuperClassInterface =
+        EnsureMulleClassInterface(SemaRef, Super);
+    if (SuperClassInterface)
+      ClassInterface->setSuperClass(Context.getTrivialTypeSourceInfo(
+          Context.getObjCInterfaceType(SuperClassInterface),
+          IFace->getSuperClassLoc()));
+  }
+
+  return ClassInterface;
+}
+
+static ObjCMethodDecl *CopyMulleClassMethod(ASTContext &Context,
+                                            ObjCInterfaceDecl *ClassInterface,
+                                            const ObjCMethodDecl *Method) {
+  if (!Method->isClassMethod() || Method->isInvalidDecl())
+    return nullptr;
+
+  if (ClassInterface->getInstanceMethod(Method->getSelector()))
+    return nullptr;
+
+  QualType ReturnType = Method->getReturnType();
+  ObjCMethodDecl *Copy = ObjCMethodDecl::Create(
+      Context, SourceLocation(), SourceLocation(), Method->getSelector(),
+      ReturnType, Context.getTrivialTypeSourceInfo(ReturnType),
+      ClassInterface, /*isInstance=*/true, Method->isVariadic(),
+      Method->isPropertyAccessor(), /*isSynthesizedAccessorStub=*/false,
+      /*isImplicitlyDeclared=*/true, /*isDefined=*/false,
+      Method->getImplementationControl(), Method->hasRelatedResultType());
+  Copy->setObjCDeclQualifier(Method->getObjCDeclQualifier());
+
+  SmallVector<ParmVarDecl *, 8> Params;
+  for (const ParmVarDecl *Param : Method->parameters()) {
+    QualType ParamType = Param->getType();
+    ParmVarDecl *NewParam = ParmVarDecl::Create(
+        Context, Copy, SourceLocation(), SourceLocation(),
+        Param->getIdentifier(), ParamType,
+        Context.getTrivialTypeSourceInfo(ParamType), Param->getStorageClass(),
+        /*DefArg=*/nullptr);
+    NewParam->setObjCDeclQualifier(Param->getObjCDeclQualifier());
+    Params.push_back(NewParam);
+  }
+  Copy->setMethodParams(Context, Params, {});
+
+  ClassInterface->addDecl(Copy);
+  return Copy;
+}
+
+static ObjCPropertyDecl *
+CopyMulleClassProperty(ASTContext &Context,
+                       ObjCInterfaceDecl *ClassInterface,
+                       const ObjCPropertyDecl *Property) {
+  if (!Property->isClassProperty())
+    return nullptr;
+
+  if (ClassInterface->getProperty(Property->getIdentifier(),
+                                  /*IsInstance=*/true))
+    return nullptr;
+
+  QualType Type = Property->getType();
+  ObjCPropertyDecl *Copy = ObjCPropertyDecl::Create(
+      Context, ClassInterface, SourceLocation(), Property->getIdentifier(),
+      SourceLocation(), SourceLocation(), Type,
+      Context.getTrivialTypeSourceInfo(Type),
+      Property->getPropertyImplementation());
+
+  unsigned Attributes = Property->getPropertyAttributes() &
+                        ~ObjCPropertyAttribute::kind_class;
+  unsigned AttributesAsWritten =
+      Property->getPropertyAttributesAsWritten() &
+      ~ObjCPropertyAttribute::kind_class;
+  Copy->overwritePropertyAttributes(Attributes);
+  Copy->setPropertyAttributesAsWritten(
+      static_cast<ObjCPropertyAttribute::Kind>(AttributesAsWritten));
+  Copy->setGetterName(Property->getGetterName());
+  Copy->setSetterName(Property->getSetterName());
+  Copy->setAdderName(Property->getAdderName());
+  Copy->setRemoverName(Property->getRemoverName());
+  ClassInterface->addDecl(Copy);
+
+  std::string IvarName = "_";
+  IvarName += Property->getNameAsString();
+  IdentifierInfo *IvarII = &Context.Idents.get(IvarName);
+  ObjCIvarDecl *Ivar = ObjCIvarDecl::Create(
+      Context, ClassInterface, SourceLocation(), SourceLocation(), IvarII,
+      Type, Context.getTrivialTypeSourceInfo(Type), ObjCIvarDecl::Public,
+      /*BW=*/nullptr, /*synthesized=*/true);
+  ClassInterface->addDecl(Ivar);
+  Copy->setPropertyIvarDecl(Ivar);
+
+  if (ObjCMethodDecl *Getter =
+          ClassInterface->getInstanceMethod(Copy->getGetterName()))
+    Copy->setGetterMethodDecl(Getter);
+  if (ObjCMethodDecl *Setter =
+          ClassInterface->getInstanceMethod(Copy->getSetterName()))
+    Copy->setSetterMethodDecl(Setter);
+  if (ObjCMethodDecl *Adder =
+          ClassInterface->getInstanceMethod(Copy->getAdderName()))
+    Copy->setAdderMethodDecl(Adder);
+  if (ObjCMethodDecl *Remover =
+          ClassInterface->getInstanceMethod(Copy->getRemoverName()))
+    Copy->setRemoverMethodDecl(Remover);
+
+  return Copy;
+}
+
+static void MirrorMulleClassMembers(ASTContext &Context,
+                                    const ObjCContainerDecl *From,
+                                    ObjCInterfaceDecl *ClassInterface) {
+  for (const ObjCPropertyDecl *Property : From->class_properties())
+    CopyMulleClassProperty(Context, ClassInterface, Property);
+  for (const ObjCMethodDecl *Method : From->class_methods())
+    CopyMulleClassMethod(Context, ClassInterface, Method);
+}
+
+static ObjCInterfaceDecl *EnsureMulleClassInterfaceAndMirror(
+    Sema &SemaRef, ObjCInterfaceDecl *IFace, const ObjCContainerDecl *From) {
+  if (!SemaRef.getLangOpts().ObjCRuntime.hasMulleMetaABI())
+    return nullptr;
+  ObjCInterfaceDecl *ClassInterface =
+      EnsureMulleClassInterface(SemaRef, IFace);
+  if (ClassInterface && From)
+    MirrorMulleClassMembers(SemaRef.getASTContext(), From, ClassInterface);
+  if (ClassInterface && From == IFace)
+    for (ObjCProtocolDecl *Proto : IFace->all_referenced_protocols())
+      MirrorMulleClassMembers(SemaRef.getASTContext(), Proto, ClassInterface);
+  return ClassInterface;
+}
+// @mulle-objc@ class interface: class-side ObjCInterfaceDecl <
 /// ActOnStartOfObjCMethodDef - This routine sets up parameters; invisible
 /// and user declared, in the method definition's AST.
 void SemaObjC::ActOnStartOfObjCMethodDef(Scope *FnBodyScope, Decl *D) {
@@ -504,108 +658,40 @@ void SemaObjC::ActOnStartOfObjCMethodDef(Scope *FnBodyScope, Decl *D) {
    }
    // @mulle-objc@ MetaABI: save scope for later retrieval in ActonMethod <
 
-  // @mulle-objc@ class-property: retype self in + methods >
-  // In + methods of a class with class properties (own or inherited),
-  // give self an internal struct pointer type so self->_field resolves
-  // as a normal MemberExpr. The struct has a char spacer of
-  // MULLE_OBJC_CLASSPAIR_IVAR_BASE bytes followed by the class property ivars.
+  // @mulle-objc@ class interface: type self as the class-side interface >
+  // In a + method self is the class object. Give it the implicit class-side
+  // interface type so both class methods and class-property ivars resolve
+  // through normal ObjC lookup.
   if (getLangOpts().ObjCRuntime.hasMulleMetaABI() && MDecl->isClassMethod())
   {
      ObjCInterfaceDecl *ClassDecl = MDecl->getClassInterface();
      if (ClassDecl)
      {
-        // Collect all class property ivars (inherited + own) in layout order
-        SmallVector<const ObjCInterfaceDecl *, 8> Hierarchy;
-        for (const ObjCInterfaceDecl *C = ClassDecl; C; C = C->getSuperClass())
-           Hierarchy.push_back(C);
-        std::reverse(Hierarchy.begin(), Hierarchy.end());
-
-        SmallVector<const ObjCPropertyDecl *, 8> AllClassProps;
-        for (const ObjCInterfaceDecl *C : Hierarchy)
-           for (const ObjCPropertyDecl *PD : C->properties())
-              if (PD->isClassProperty())
-                 AllClassProps.push_back(PD);
-
-        if (!AllClassProps.empty())
+        ObjCInterfaceDecl *ClassInterface =
+           EnsureMulleClassInterfaceAndMirror(SemaRef, ClassDecl, ClassDecl);
+        if (ClassInterface)
         {
-           // Compute MULLE_OBJC_CLASSPAIR_IVAR_BASE from the AST:
-           // sizeof(struct _mulle_objc_classpair) - offsetof(struct _mulle_objc_classpair, infraclass)
-           uint64_t SpacerSize = 0;
-           IdentifierInfo *ClasspairII = &Context.Idents.get("_mulle_objc_classpair");
-           TagDecl *ClasspairDecl = nullptr;
-           LookupResult R(SemaRef, ClasspairII, SourceLocation(), Sema::LookupTagName);
-           if (SemaRef.LookupName(R, FnBodyScope) && R.isSingleResult())
-              ClasspairDecl = dyn_cast<TagDecl>(R.getFoundDecl());
-           if (ClasspairDecl)
-           {
-              QualType ClasspairTy = Context.getTypeDeclType(cast<TypeDecl>(ClasspairDecl));
-              uint64_t ClasspairSize = Context.getTypeSize(ClasspairTy) / 8;
-              // Find infraclass field offset
-              if (RecordDecl *RD = dyn_cast<RecordDecl>(ClasspairDecl))
-              {
-                 for (FieldDecl *FD : RD->fields())
-                 {
-                    if (FD->getName() == "infraclass")
-                    {
-                       uint64_t InfraOffset = Context.getFieldOffset(FD) / 8;
-                       SpacerSize = ClasspairSize - InfraOffset;
-                       break;
-                    }
-                 }
-              }
-           }
+           QualType SelfTy = Context.getObjCObjectPointerType(
+              Context.getObjCInterfaceType(ClassInterface));
+           if (VarDecl *SelfDecl = MDecl->getSelfDecl())
+              SelfDecl->setType(SelfTy);
 
-           if (SpacerSize > 0)
-           {
-              // Build struct __Foo_classivars { char __spacer[N]; <class prop fields>; }
-              std::string RecordName = "__";
-              RecordName += ClassDecl->getNameAsString();
-              RecordName += "_classivars";
-              IdentifierInfo *RecordID = &Context.Idents.get(RecordName);
-              RecordDecl *RD = RecordDecl::Create(Context, TagTypeKind::Struct,
-                                                  Context.getTranslationUnitDecl(),
-                                                  SourceLocation(), SourceLocation(),
-                                                  RecordID);
-              // Spacer field: char __spacer[SpacerSize]
-              QualType CharTy = Context.CharTy;
-              QualType SpacerTy = Context.getConstantArrayType(
-                 CharTy,
-                 llvm::APInt(64, SpacerSize),
-                 nullptr,
-                 ArraySizeModifier::Normal, 0);
-              FieldDecl *SpacerFD = FieldDecl::Create(Context, RD,
-                                                      SourceLocation(), SourceLocation(),
-                                                      &Context.Idents.get("__spacer"),
-                                                      SpacerTy,
-                                                      Context.getTrivialTypeSourceInfo(SpacerTy),
-                                                      nullptr, false, ICIS_NoInit);
-              RD->addDecl(SpacerFD);
-              // Class property ivar fields (inherited + own, in layout order)
-              for (const ObjCPropertyDecl *PD : AllClassProps)
-              {
-                 std::string FieldName = "_";
-                 FieldName += PD->getNameAsString();
-                 FieldDecl *FD = FieldDecl::Create(Context, RD,
-                                                   SourceLocation(), SourceLocation(),
-                                                   &Context.Idents.get(FieldName),
-                                                   PD->getType(),
-                                                   Context.getTrivialTypeSourceInfo(PD->getType()),
-                                                   nullptr, false, ICIS_NoInit);
-                 RD->addDecl(FD);
-              }
-              RD->completeDefinition();
-
-              QualType StructTy = Context.getTypeDeclType((TypeDecl *) RD);
-              QualType SelfPtrTy = Context.getPointerType(StructTy);
-
-              // Retype self to struct __Foo_classivars *
-              if (VarDecl *SelfDecl = MDecl->getSelfDecl())
-                 SelfDecl->setType(SelfPtrTy);
+           // Class methods defined only in an implementation are not part of
+           // the interface mirror. Make the ones seen so far visible on the
+           // class side as they are parsed.
+           if (auto *Impl =
+                   dyn_cast<ObjCImplementationDecl>(MDecl->getDeclContext())) {
+              for (const ObjCMethodDecl *Method : Impl->class_methods())
+                 CopyMulleClassMethod(Context, ClassInterface, Method);
+           } else if (auto *CatImpl = dyn_cast<ObjCCategoryImplDecl>(
+                          MDecl->getDeclContext())) {
+              for (const ObjCMethodDecl *Method : CatImpl->class_methods())
+                 CopyMulleClassMethod(Context, ClassInterface, Method);
            }
         }
      }
   }
-  // @mulle-objc@ class-property: retype self in + methods <
+  // @mulle-objc@ class interface: type self as the class-side interface <
 
   // The ObjC parser requires parameter names so there's no need to check.
   SemaRef.CheckParmsForFunctionDef(MDecl->parameters(),
@@ -5124,6 +5210,16 @@ Decl *SemaObjC::ActOnAtEnd(Scope *S, SourceRange AtEnd,
       for (auto *I : CDecl->properties())
         ProcessPropertyDecl(I);
     CDecl->setAtEndRange(AtEnd);
+    // @mulle-objc@ class interface: build/mirror class-side members >
+    if (getLangOpts().ObjCRuntime.hasMulleMetaABI()) {
+      if (auto *ID = dyn_cast<ObjCInterfaceDecl>(ClassDecl)) {
+        EnsureMulleClassInterfaceAndMirror(SemaRef, ID, ID);
+      } else if (auto *Cat = dyn_cast<ObjCCategoryDecl>(ClassDecl)) {
+        if (ObjCInterfaceDecl *ID = Cat->getClassInterface())
+          EnsureMulleClassInterfaceAndMirror(SemaRef, ID, Cat);
+      }
+    }
+    // @mulle-objc@ class interface: build/mirror class-side members <
   }
   if (ObjCImplementationDecl *IC=dyn_cast<ObjCImplementationDecl>(ClassDecl)) {
     IC->setAtEndRange(AtEnd);

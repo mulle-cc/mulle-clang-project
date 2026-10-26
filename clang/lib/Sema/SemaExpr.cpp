@@ -9718,12 +9718,30 @@ static AssignConvertType checkBlockPointerTypesForAssignment(Sema &S,
 
 /// checkObjCPointerTypesForAssignment - Compares two objective-c pointer types
 /// for assignment compatibility.
+// @mulle-objc@ class interface: allow implicit Class conversions >
+static bool isMulleClassInterfacePointer(QualType T) {
+  const auto *OPT = T->getAs<ObjCObjectPointerType>();
+  if (!OPT)
+    return false;
+  const ObjCInterfaceDecl *ID = OPT->getInterfaceDecl();
+  return ID && ID->isClassInterface();
+}
+// @mulle-objc@ class interface: allow implicit Class conversions <
 static AssignConvertType checkObjCPointerTypesForAssignment(Sema &S,
                                                             QualType LHSType,
                                                             QualType RHSType) {
   assert(LHSType.isCanonical() && "LHS was not canonicalized!");
   assert(RHSType.isCanonical() && "RHS was not canonicalized!");
 
+  // @mulle-objc@ class interface: allow implicit Class conversions >
+  // The class-side interface represents the class object itself, so it is
+  // interchangeable with Class.
+  if ((LHSType->isObjCClassType() &&
+       isMulleClassInterfacePointer(RHSType)) ||
+      (RHSType->isObjCClassType() &&
+       isMulleClassInterfacePointer(LHSType)))
+    return AssignConvertType::Compatible;
+  // @mulle-objc@ class interface: allow implicit Class conversions <
   if (LHSType->isObjCBuiltinType()) {
     // Class is not compatible with ObjC object pointers.
     if (LHSType->isObjCClassType() && !RHSType->isObjCBuiltinType() &&
