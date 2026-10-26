@@ -3820,6 +3820,19 @@ ExprResult SemaObjC::BuildInstanceMessage(
           // If we have implementations in scope, check "private" methods.
           Method = ClassDecl->lookupPrivateMethod(Sel);
 
+          // @mulle-objc@ class interface: class-side message fallback >
+          // A class-side interface is the class object. Fall back to normal
+          // class-message lookup, including the root instance-method fallback
+          // that class messages to 'Class' support.
+          if (!Method && ClassDecl->isClassInterface())
+            if (ObjCInterfaceDecl *Instance =
+                    ClassDecl->getInstanceInterfaceDecl()) {
+              Method = Instance->lookupClassMethod(Sel);
+              if (!Method)
+                Method = Instance->lookupPrivateClassMethod(Sel);
+            }
+          // @mulle-objc@ class interface: class-side message fallback <
+
           if (!Method && getLangOpts().ObjCAutoRefCount) {
             Diag(SelLoc, diag::err_arc_may_not_respond)
               << OCIType->getPointeeType() << Sel << RecRange
@@ -5753,6 +5766,25 @@ ExprResult SemaObjC::BuildIvarRefExpr(Scope *S, SourceLocation Loc,
   return Result;
 }
 
+// @mulle-objc@ class interface: composite runtime class pointers >
+static bool isMulleClassIfacePointerForComposite(QualType T) {
+  const auto *OPT = T->getAs<ObjCObjectPointerType>();
+  if (!OPT)
+    return false;
+  const ObjCInterfaceDecl *ID = OPT->getInterfaceDecl();
+  return ID && ID->isClassInterface();
+}
+
+static bool isMulleClassIfaceCompatibleForComposite(ASTContext &Context,
+                                                    QualType T) {
+  if (T->isObjCClassType() || T->isObjCQualifiedClassType() ||
+      T->isObjCIdType() || T->isObjCQualifiedIdType())
+    return true;
+  return Context.hasSameType(T, Context.getObjCClassRedefinitionType()) ||
+         Context.hasSameType(T, Context.getObjCIdRedefinitionType());
+}
+// @mulle-objc@ class interface: composite runtime class pointers <
+
 QualType SemaObjC::FindCompositeObjCPointerType(ExprResult &LHS,
                                                 ExprResult &RHS,
                                                 SourceLocation QuestionLoc) {
@@ -5788,6 +5820,22 @@ QualType SemaObjC::FindCompositeObjCPointerType(ExprResult &LHS,
                                     CK_CPointerToObjCPointerCast);
     return RHSTy;
   }
+  // @mulle-objc@ class interface: composite runtime class pointers >
+  // A class-side interface and its Class/id or runtime struct view refer to
+  // the same object; keep the class-side interface as the composite type.
+  if (isMulleClassIfacePointerForComposite(LHSTy) &&
+      isMulleClassIfaceCompatibleForComposite(Context, RHSTy)) {
+    RHS = SemaRef.ImpCastExprToType(RHS.get(), LHSTy,
+                                    CK_CPointerToObjCPointerCast);
+    return LHSTy;
+  }
+  if (isMulleClassIfacePointerForComposite(RHSTy) &&
+      isMulleClassIfaceCompatibleForComposite(Context, LHSTy)) {
+    LHS = SemaRef.ImpCastExprToType(LHS.get(), RHSTy,
+                                    CK_CPointerToObjCPointerCast);
+    return RHSTy;
+  }
+  // @mulle-objc@ class interface: composite runtime class pointers <
   // And the same for struct objc_selector* / SEL
   if (Context.isObjCSelType(LHSTy) &&
       (Context.hasSameType(RHSTy, Context.getObjCSelRedefinitionType()))) {

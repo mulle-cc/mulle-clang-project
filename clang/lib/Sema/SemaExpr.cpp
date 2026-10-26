@@ -9727,6 +9727,21 @@ static bool isMulleClassInterfacePointer(QualType T) {
   return ID && ID->isClassInterface();
 }
 // @mulle-objc@ class interface: allow implicit Class conversions <
+// @mulle-objc@ class interface: allow runtime struct pointer conversions >
+// A class-side interface pointer denotes the class object. Compatibility
+// follows the Class/id redefinition types provided by the source code.
+static bool isMulleClassIfaceCompatiblePointer(ASTContext &Context,
+                                               QualType T) {
+  return Context.hasSameType(T, Context.getObjCClassRedefinitionType()) ||
+         Context.hasSameType(T, Context.getObjCIdRedefinitionType());
+}
+
+static bool isMulleClassLikeObjCType(QualType T) {
+  return isMulleClassInterfacePointer(T) || T->isObjCClassType() ||
+         T->isObjCQualifiedClassType() || T->isObjCIdType() ||
+         T->isObjCQualifiedIdType();
+}
+// @mulle-objc@ class interface: allow runtime struct pointer conversions <
 static AssignConvertType checkObjCPointerTypesForAssignment(Sema &S,
                                                             QualType LHSType,
                                                             QualType RHSType) {
@@ -10033,6 +10048,15 @@ AssignConvertType Sema::CheckAssignmentConstraints(QualType LHSType,
     // C pointers are not compatible with ObjC object pointers,
     // with two exceptions:
     if (isa<ObjCObjectPointerType>(RHSType)) {
+      // @mulle-objc@ class interface: allow runtime struct pointer conversions >
+      //  - the class object to/from its Class/id redefinition or runtime
+      //    object/class struct representation
+      if (isMulleClassInterfacePointer(RHSType) &&
+          isMulleClassIfaceCompatiblePointer(Context, LHSType)) {
+        Kind = CK_BitCast;
+        return AssignConvertType::Compatible;
+      }
+      // @mulle-objc@ class interface: allow runtime struct pointer conversions <
       //  - conversions to void*
       if (LHSPointer->getPointeeType()->isVoidType()) {
         Kind = CK_BitCast;
@@ -10128,6 +10152,15 @@ AssignConvertType Sema::CheckAssignmentConstraints(QualType LHSType,
     if (isa<PointerType>(RHSType)) {
       Kind = CK_CPointerToObjCPointerCast;
 
+      // @mulle-objc@ class interface: allow runtime struct pointer conversions >
+      //  - the class object to/from its Class/id redefinition or runtime
+      //    object/class struct representation
+      if (isMulleClassInterfacePointer(LHSType) &&
+          isMulleClassIfaceCompatiblePointer(Context, RHSType)) {
+        Kind = CK_BitCast;
+        return AssignConvertType::Compatible;
+      }
+      // @mulle-objc@ class interface: allow runtime struct pointer conversions <
       //  - conversions from 'void*'
       if (RHSType->isVoidPointerType()) {
         return AssignConvertType::Compatible;
@@ -13406,11 +13439,18 @@ QualType Sema::CheckCompareOperands(ExprResult &LHS, ExprResult &RHS,
       bool LPtrToVoid = LPT ? LPT->getPointeeType()->isVoidType() : false;
       bool RPtrToVoid = RPT ? RPT->getPointeeType()->isVoidType() : false;
 
-      if (!LPtrToVoid && !RPtrToVoid &&
+      // @mulle-objc@ class interface: compare runtime class views >
+      bool MulleClassComparison =
+          (isMulleClassInterfacePointer(LHSType) &&
+           isMulleClassIfaceCompatiblePointer(Context, RHSType)) ||
+          (isMulleClassInterfacePointer(RHSType) &&
+           isMulleClassIfaceCompatiblePointer(Context, LHSType));
+      if (!LPtrToVoid && !RPtrToVoid && !MulleClassComparison &&
           !Context.typesAreCompatible(LHSType, RHSType)) {
         diagnoseDistinctPointerComparison(*this, Loc, LHS, RHS,
                                           /*isError*/false);
       }
+      // @mulle-objc@ class interface: compare runtime class views <
       // FIXME: If LPtrToVoid, we should presumably convert the LHS rather than
       // the RHS, but we have test coverage for this behavior.
       // FIXME: Consider using convertPointersToCompositeType in C++.
@@ -13436,9 +13476,17 @@ QualType Sema::CheckCompareOperands(ExprResult &LHS, ExprResult &RHS,
     }
     if (LHSType->isObjCObjectPointerType() &&
         RHSType->isObjCObjectPointerType()) {
-      if (!Context.areComparableObjCPointerTypes(LHSType, RHSType))
+      // @mulle-objc@ class interface: compare runtime class views >
+      bool MulleClassComparison =
+          (isMulleClassInterfacePointer(LHSType) &&
+           isMulleClassLikeObjCType(RHSType)) ||
+          (isMulleClassInterfacePointer(RHSType) &&
+           isMulleClassLikeObjCType(LHSType));
+      if (!MulleClassComparison &&
+          !Context.areComparableObjCPointerTypes(LHSType, RHSType))
         diagnoseDistinctPointerComparison(*this, Loc, LHS, RHS,
                                           /*isError*/false);
+      // @mulle-objc@ class interface: compare runtime class views <
       if (isObjCObjectLiteral(LHS) || isObjCObjectLiteral(RHS))
         diagnoseObjCLiteralComparison(*this, Loc, LHS, RHS, Opc);
 
