@@ -432,6 +432,16 @@ static ObjCMethodDecl *CopyMulleClassMethod(ASTContext &Context,
   }
   Copy->setMethodParams(Context, Params, {});
 
+  // @mulle-objc@ class interface: reuse MetaABI ABI records >
+  // The mirror is used for message lookup only, but message sends take the
+  // ABI description from the method declaration. Share the records with the
+  // original class method so struct arguments and returns keep their
+  // address/value passing semantics.
+  Copy->setParamRecord(Method->getParamRecord());
+  Copy->setRvalRecord(Method->getRvalRecord());
+  Copy->setMetaABIVoidPointerParam(Method->isMetaABIVoidPointerParam());
+  // @mulle-objc@ class interface: reuse MetaABI ABI records <
+
   ClassInterface->addDecl(Copy);
   return Copy;
 }
