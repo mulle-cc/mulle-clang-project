@@ -148,6 +148,54 @@ public:
 };
 // @mulle-objc@ inline header rewriting <
 
+// @mulle-objc@ dependency directive in macro bodies >
+// @dependency inside a macro body is only a token sequence, not an AST decl.
+// Blank it while the macro is being defined so the emitted macro expands to
+// nothing instead of carrying ObjC syntax into the C output.
+class MulleDependencyMacroRewriter : public PPCallbacks {
+  SourceManager &SM;
+  Rewriter      &Rewrite;
+public:
+  MulleDependencyMacroRewriter(SourceManager &SM, Rewriter &Rewrite)
+      : SM(SM), Rewrite(Rewrite) {}
+
+  void MacroDefined(const Token &MacroNameTok,
+                    const MacroDirective *MD) override {
+    const MacroInfo *MI = MD ? MD->getMacroInfo() : nullptr;
+    if (!MI)
+      return;
+
+    for (const Token &T : MI->tokens()) {
+      if (!T.isObjCAtKeyword(tok::objc_dependency))
+        continue;
+
+      SourceLocation At = T.getLocation();
+      if (At.isInvalid())
+        continue;
+
+      const char *Start = SM.getCharacterData(At);
+      const char *P     = Start;
+      while (*P && *P != '\n' && *P != '\r' && *P != ';')
+        ++P;
+
+      const char *End = P;
+      if (*P == ';')
+        ++End;
+      else {
+        // Preserve a macro line continuation backslash.
+        while (End > Start &&
+               (End[ -1] == ' ' || End[ -1] == '\t' || End[ -1] == '\r'))
+          --End;
+        if (End > Start && End[ -1] == '\\')
+          --End;
+      }
+      if (End > Start)
+        Rewrite.ReplaceText(At, End - Start, " ");
+    }
+  }
+};
+// @mulle-objc@ dependency directive in macro bodies <
+
 // @mulle-objc@ copy cstring property >
 //
 // Emit the '.bits' initializer of a property for the C output.
@@ -258,6 +306,10 @@ public:
     PP.addPPCallbacks(std::make_unique<MulleImportTracker>(
         *SM, Diags, SM->getMainFileID(), Imports));
     // @mulle-objc@ inline header rewriting <
+    // @mulle-objc@ dependency directive in macro bodies >
+    PP.addPPCallbacks(std::make_unique<MulleDependencyMacroRewriter>(
+        *SM, Rewrite));
+    // @mulle-objc@ dependency directive in macro bodies <
   }
 
   bool HandleTopLevelDecl(DeclGroupRef D) override {
@@ -281,7 +333,8 @@ public:
     // If the source used mulle-sde import.h (now dropped), we still need the
     // runtime header. Emit it unconditionally — the include guard makes
     // double-inclusion safe.
-    if (Result.find("#include <mulle-objc-runtime/mulle-objc-runtime.h>") == std::string::npos)
+    if (!LangOpts.ObjCNoRuntimeHeader &&
+        Result.find("#include <mulle-objc-runtime/mulle-objc-runtime.h>") == std::string::npos)
       Result.insert(0, "#include <mulle-objc-runtime/mulle-objc-runtime.h>\n");
 
     // Prepend TPS/FCS/TAO defines at the very top of the output so the C
@@ -359,7 +412,26 @@ public:
     // Emit pool push helper if @autoreleasepool was used.
     // NSAutoreleasePool.h can't be included in plain C, so we emit the
     // required struct and inline function directly.
-    if (NeedsAutoreleasePool) {
+    // @mulle-objc@ skip injected pool ABI when an imported header provides it >
+    bool HavePoolDefinitions = false;
+    {
+      std::function<void(const std::vector<ImportEntry> &)> ScanImports =
+          [&](const std::vector<ImportEntry> &Entries) {
+            for (const auto &E : Entries) {
+              const RewriteBuffer &B = Rewrite.getEditBuffer(E.FID);
+              std::string T(B.begin(), B.end());
+              if (T.find("struct _mulle_objc_poolconfiguration") !=
+                      std::string::npos ||
+                  T.find("struct _mulle_objc_threadfoundationinfo") !=
+                      std::string::npos)
+                HavePoolDefinitions = true;
+              ScanImports(E.Children);
+            }
+          };
+      ScanImports(Imports);
+    }
+    if (NeedsAutoreleasePool && !HavePoolDefinitions) {
+    // @mulle-objc@ skip injected pool ABI when an imported header provides it <
       size_t pos = Result.rfind("\n#include");
       if (pos != std::string::npos)
         pos = Result.find('\n', pos + 1) + 1;
@@ -486,6 +558,19 @@ public:
     // Recursively splice #import lines with rewritten header content.
     // Done AFTER all post-processing so macros/TPS are only in the main file.
     if (!Imports.empty()) {
+      std::function<const ImportEntry *(FileID,
+                                         const std::vector<ImportEntry> &)>
+      FindImport = [&](FileID FID,
+                       const std::vector<ImportEntry> &Entries)
+                       -> const ImportEntry * {
+        for (const auto &entry : Entries) {
+          if (entry.FID == FID)
+            return &entry;
+          if (const ImportEntry *found = FindImport(FID, entry.Children))
+            return found;
+        }
+        return nullptr;
+      };
       std::function<std::string(const std::string &, const std::vector<ImportEntry> &)>
       SpliceImports = [&](const std::string &Text,
                           const std::vector<ImportEntry> &Entries) -> std::string
@@ -509,6 +594,12 @@ public:
             if (line.find(fname) != std::string::npos) { IE = &entry; break; }
           }
           if (IE) {
+            // Repeated #imports have no child list of their own. Reuse the
+            // original entry's children so nested imports stay inlined too.
+            if (IE->Children.empty()) {
+              if (const ImportEntry *Original = FindImport(IE->FID, Imports))
+                IE = Original;
+            }
             StringRef raw = SM->getBufferData(IE->FID);
             // Check for #pragma pack
             if (raw.find("#pragma pack") != StringRef::npos) {
@@ -1562,11 +1653,33 @@ void RewriteMulleObjC::RewriteCategoryImplDecl(ObjCCategoryImplDecl *D) {
 }
 
 void RewriteMulleObjC::RewriteProtocolDecl(ObjCProtocolDecl *D) {
-  // @protocol — no C output needed
-  // Only erase the definition; forward decls are handled by RewriteForwardClassDecl
-  // (for @mixin) or are already erased by the interface rewrite.
-  if (D->isThisDeclarationADefinition())
-    ReplaceText(D->getSourceRange(), "");
+  // @protocol — no C output needed, for definitions and forward declarations
+  // alike. RewriteForwardClassDecl only handles @class.
+  // @mulle-objc@ emit-c: erase forward @protocol declarations >
+  SourceRange R      = D->getSourceRange();
+  SourceLocation Begin = D->getBeginLoc();
+  SourceLocation End   = R.getEnd();
+  if (Begin.isInvalid())
+    return;
+  if (!D->isThisDeclarationADefinition()) {
+    SourceLocation Semi = Lexer::findLocationAfterToken(
+        End, tok::semi, *SM, LangOpts, false);
+    if (Semi.isValid())
+      End = Semi.getLocWithOffset(-1);
+  }
+  {
+    // getBeginLoc() may point at the protocol name; extend back to the '@'.
+    const char *Buf   = SM->getCharacterData(Begin);
+    const char *Start = SM->getCharacterData(
+        SM->getLocForStartOfFile(SM->getFileID(Begin)));
+    const char *p     = Buf;
+    while (p > Start && *p != '@')
+      --p;
+    if (*p == '@')
+      Begin = Begin.getLocWithOffset(p - Buf);
+  }
+  ReplaceText(SourceRange(Begin, End), "");
+  // @mulle-objc@ emit-c: erase forward @protocol declarations <
 }
 
 // ---------------------------------------------------------------------------

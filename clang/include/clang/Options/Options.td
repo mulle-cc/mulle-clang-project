@@ -6655,6 +6655,11 @@ def mulle_objc_portable_call : Flag<["--"], "mulle-objc-portable-call">, Flags<[
   Visibility<[ClangOption, CC1Option]>,
   HelpText<"Emit mulle_metaabi_object_call macro calls in --mulle-objc-emit-c output (portable across architectures)">;
 // @mulle-objc@ --mulle-objc-portable-call flag <
+// @mulle-objc@ --mulle-objc-no-runtime-header flag >
+def mulle_objc_no_runtime_header : Flag<["--"], "mulle-objc-no-runtime-header">, Flags<[NoXarchOption]>,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"Do not prepend #include <mulle-objc-runtime/mulle-objc-runtime.h> to --mulle-objc-emit-c output">;
+// @mulle-objc@ --mulle-objc-no-runtime-header flag <
 // @mulle-objc@ --mulle-objc-emit-deps flag >
 def mulle_objc_emit_deps : Joined<["--"], "mulle-objc-emit-deps=">,
   Flags<[NoXarchOption]>, Visibility<[ClangOption, CC1Option]>,
