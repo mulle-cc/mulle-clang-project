@@ -61,7 +61,7 @@ class MulleImportTracker : public PPCallbacks {
   FileID                      MainFID;
   std::vector<ImportEntry>   &Imports;     // top-level imports from main file
   // All imported FileIDs (for #import-inside-#include detection)
-  std::set<FileID>            ImportedFIDs;
+  std::set<FileID>           &ImportedFIDs;
   // Stack of (parent FileID → children vector) for building the tree
   // Top of stack is the current file's import list
   std::vector<std::pair<FileID, std::vector<ImportEntry>*>> Stack_;
@@ -75,8 +75,10 @@ class MulleImportTracker : public PPCallbacks {
   std::vector<Pending> Pending_;
 public:
   MulleImportTracker(SourceManager &SM, DiagnosticsEngine &Diags,
-                     FileID MainFID, std::vector<ImportEntry> &Imports)
-      : SM(SM), Diags(Diags), MainFID(MainFID), Imports(Imports) {
+                     FileID MainFID, std::vector<ImportEntry> &Imports,
+                     std::set<FileID> &ImportedFIDs)
+      : SM(SM), Diags(Diags), MainFID(MainFID), Imports(Imports),
+        ImportedFIDs(ImportedFIDs) {
     Stack_.push_back({ MainFID, &Imports });
   }
 
@@ -562,32 +564,110 @@ MulleObjCPropertyBitsInitializer( const ObjCPropertyDecl *PD, uint32_t setterId)
 // @mulle-objc@ copy cstring property <
 
 
+// @mulle-objc@ MetaABI voidptr-packed param >
+//
+// A single parameter that fits into a void * is passed by value in the
+// MetaABI slot, not by address. Convert the slot contents to the declared
+// parameter type.
+//
+static std::string
+MulleObjCMetaABIPackedValueExpr(QualType T, const std::string &TypeName,
+                                const std::string &ParamName)
+{
+  if (T->isIntegralOrEnumerationType())
+    return "(" + TypeName + ")(intptr_t) " + ParamName;
+  if (T->isAnyPointerType() || T->isObjCObjectPointerType())
+    return "(" + TypeName + ") " + ParamName;
+  return "*(" + TypeName + " *) &" + ParamName;
+}
+// @mulle-objc@ MetaABI voidptr-packed param <
+
+
 // @mulle-objc@ nil/NULL message argument >
 //
 // A nil/NULL message argument expands from a macro, so its rewritten text
 // comes out empty. Emit a '0' initializer instead, because an empty one is
 // invalid C ('&(T){ }' is rejected by e.g. tcc).
 //
+static SourceLocation
+MulleObjCExpansionBegin(SourceManager &SM, SourceLocation Loc)
+{
+  if (! Loc.isValid())
+    return Loc;
+  // Macro arguments already point at their source-level tokens. Macro bodies
+  // spell at the definition, which is only usable when the entire range is
+  // that macro. Mixed expressions need the invocation range.
+  if (SM.isMacroArgExpansion(Loc))
+    return SM.getSpellingLoc(Loc);
+  if (SM.isMacroBodyExpansion(Loc)) {
+    CharSourceRange R = SM.getExpansionRange(Loc);
+    if (R.isValid())
+      return R.getBegin();
+  }
+  return Loc;
+}
+
+static SourceLocation
+MulleObjCExpansionEnd(SourceManager &SM, SourceLocation Loc)
+{
+  if (! Loc.isValid())
+    return Loc;
+  if (SM.isMacroArgExpansion(Loc))
+    return SM.getSpellingLoc(Loc);
+  if (SM.isMacroBodyExpansion(Loc)) {
+    CharSourceRange R = SM.getExpansionRange(Loc);
+    if (R.isValid())
+      return R.getEnd();
+  }
+  return Loc;
+}
+
 static SourceRange
 MulleObjCSpellingRange(Rewriter &Rewrite, SourceRange R)
 {
   SourceManager &SM = Rewrite.getSourceMgr();
   SourceLocation Begin = R.getBegin();
   SourceLocation End   = R.getEnd();
-  if (Begin.isValid() &&
-      (SM.isMacroArgExpansion(Begin) || SM.isMacroBodyExpansion(Begin))) {
+
+  // Keep the established rendering for an expression that is itself one
+  // macro expansion (bare nil, NULL, etc.).
+  if (Begin.isMacroID() && End.isMacroID() &&
+      SM.getExpansionLoc(Begin) == SM.getExpansionLoc(End)) {
     SourceLocation SpellBegin = SM.getSpellingLoc(Begin);
     SourceLocation SpellEnd   = SM.getSpellingLoc(End);
     if (SpellBegin.isValid() && SpellEnd.isValid())
       return SourceRange(SpellBegin, SpellEnd);
   }
-  return R;
+
+  // Map either end independently. An expression such as 'p == nil' has a
+  // macro expansion only at its trailing edge; a macro spelling location
+  // points into the definition and yields empty or oversized text.
+  return SourceRange(MulleObjCExpansionBegin(SM, Begin),
+                     MulleObjCExpansionEnd(SM, End));
 }
 
 std::string
 MulleObjCRewrittenMessageArgument( Rewriter &Rewrite, const Expr *Arg, ASTContext &Context)
 {
   std::string   S;
+  const Expr   *E = Arg->IgnoreParenImpCasts();
+
+  // Rebuild conditionals from their subexpressions. Taking the rewritten text
+  // of the whole range fails when the trailing arm is a macro expansion such
+  // as 'nil': its spelling location points into the macro definition.
+  if (auto *CO = dyn_cast<ConditionalOperator>(E)) {
+    std::string Cond  = MulleObjCRewrittenMessageArgument(Rewrite, CO->getCond(), Context);
+    std::string True  = MulleObjCRewrittenMessageArgument(Rewrite, CO->getTrueExpr(), Context);
+    std::string False = MulleObjCRewrittenMessageArgument(Rewrite, CO->getFalseExpr(), Context);
+    if (! Cond.empty() && ! True.empty() && ! False.empty())
+      return "(" + Cond + ") ? (" + True + ") : (" + False + ")";
+  }
+  if (auto *BCO = dyn_cast<BinaryConditionalOperator>(E)) {
+    std::string Common = MulleObjCRewrittenMessageArgument(Rewrite, BCO->getCommon(), Context);
+    std::string False  = MulleObjCRewrittenMessageArgument(Rewrite, BCO->getFalseExpr(), Context);
+    if (! Common.empty() && ! False.empty())
+      return "(" + Common + ") ?: (" + False + ")";
+  }
 
   S = Rewrite.getRewrittenText(
       MulleObjCSpellingRange(Rewrite, Arg->getSourceRange()));
@@ -723,6 +803,7 @@ class RewriteMulleObjC : public ASTConsumer {
   bool                        HasObjCContent = false; // any ObjC seen?
   // @mulle-objc@ inline header rewriting >
   std::vector<ImportEntry>    Imports;   // #import directives from main file
+  std::set<FileID>            ImportedFIDs; // all files reached through #import
   // @mulle-objc@ emit-c: macro argument replacements >
   std::set<std::pair<unsigned, unsigned>> RewrittenMacroRanges;
   // @mulle-objc@ emit-c: macro argument replacements <
@@ -750,7 +831,7 @@ public:
     Rewrite.setSourceMgr(*SM, LangOpts);
     // @mulle-objc@ inline header rewriting >
     PP.addPPCallbacks(std::make_unique<MulleImportTracker>(
-        *SM, Diags, SM->getMainFileID(), Imports));
+        *SM, Diags, SM->getMainFileID(), Imports, ImportedFIDs));
     // @mulle-objc@ inline header rewriting <
     // @mulle-objc@ dependency directive in macro bodies >
     PP.addPPCallbacks(std::make_unique<MulleDependencyMacroRewriter>(
@@ -1453,7 +1534,13 @@ private:
 
 void RewriteMulleObjC::HandleTopLevelSingleDecl(Decl *D) {
   if (!D || D->isInvalidDecl()) return;
-  if (SM->isInSystemHeader(D->getLocation())) return;
+  // System headers that are #included stay verbatim and must not be rewritten.
+  // A system header reached through #import is spliced into the output, though,
+  // so its declarations have to be rewritten like any other imported header.
+  FileID FID = SM->getFileID(D->getLocation());
+  bool IsImported = FID.isValid() && ImportedFIDs.count(FID);
+  if (SM->isInSystemHeader(D->getLocation()) && ! IsImported)
+    return;
 
   // @mulle-objc@ inline header rewriting >
   bool isMainFile = (SM->getFileID(D->getLocation()) == SM->getMainFileID());
@@ -2208,21 +2295,59 @@ void RewriteMulleObjC::RewriteImplementationDecl(ObjCImplementationDecl *D) {
         FOS << "  return (void *)(intptr_t) self->" << IVarName << ";\n}\n";
       else
       {
+        auto Attrs = PD->getPropertyAttributes();
+        std::string ParamValue =
+            M->isMetaABIVoidPointerParam()
+                ? MulleObjCMetaABIPackedValueExpr(PD->getType(), IVarType,
+                                                  "_param")
+                : "*(" + IVarType + " *)_param";
         // @mulle-objc@ copy cstring property >
         //
         // a 'copy' char * is not an object, the runtime duplicates the
         // string with the allocator of the instance instead
         //
-        if( PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_copy_cstring)
+        if( Attrs & ObjCPropertyAttribute::kind_copy_cstring)
+        {
+          uint32_t Bits = 0x1 | (PD->isAtomic() ? 0x2 : 0x0) | 0x4;
+          std::string BitsHex;
+          llvm::raw_string_ostream BHS(BitsHex);
+          BHS << "0x";
+          BHS.write_hex(Bits);
           FOS << "  mulle_objc_object_set_property_cstring( self, _cmd,\n"
               << "                                          (ptrdiff_t) ((char *)"
               << " &self->" << IVarName << " - (char *) self),\n"
-              << "                                          (char *) *(void **) _param,\n"
-              << "                                          0x5);\n"
+              << "                                          (char *) (" << ParamValue << "),\n"
+              << "                                          " << BHS.str() << ");\n"
               << "  return NULL;\n}\n";
-        else
+        }
         // @mulle-objc@ copy cstring property <
-          FOS << "  self->" << IVarName << " = *(" << IVarType << " *)_param;\n  return NULL;\n}\n";
+        // @mulle-objc@ synthesized retain/copy setter >
+        //
+        // Metadata advertises retain/copy semantics and the runtime clears
+        // properties through their setter. Dispatch through the runtime helper
+        // so retain/copy/release are not silently dropped in the C output.
+        //
+        else if( PD->isRetaining() &&
+                 PD->getType()->hasObjCPointerRepresentation())
+        {
+          uint32_t Bits = (PD->isAtomic() ? 0x2 : 0x0)
+                        | (PD->isAutorelease() ? 0x0 : 0x1)
+                        | ((Attrs & ObjCPropertyAttribute::kind_copy) ? 0x4 : 0x0);
+          std::string BitsHex;
+          llvm::raw_string_ostream BHS(BitsHex);
+          BHS << "0x";
+          BHS.write_hex(Bits);
+          FOS << "  mulle_objc_object_set_property_value( self, _cmd,\n"
+              << "                                        (ptrdiff_t) ((char *)"
+              << " &self->" << IVarName << " - (char *) self),\n"
+              << "                                        (void *) (" << ParamValue << "),\n"
+              << "                                        " << BHS.str() << ");\n"
+              << "  return NULL;\n}\n";
+        }
+        // @mulle-objc@ synthesized retain/copy setter <
+        else
+          FOS << "  self->" << IVarName << " = " << ParamValue
+              << ";\n  return NULL;\n}\n";
       }
       Rewrite.InsertTextBefore(D->getAtStartLoc(), Fn);
     // @mulle-objc@ dependency directive >
@@ -2546,22 +2671,28 @@ void RewriteMulleObjC::RewriteMethodDecl(ObjCMethodDecl *M,
     }
 
   } else if (M->param_size() == 1) {
-    // Single-param: _param is a pointer to the value, unless it's a tiny struct
-    // (fits in void*) in which case the runtime packs the value into the slot.
+    // Single-param: a parameter that fits into a void * is packed by value in
+    // the MetaABI slot. Larger parameters are passed by address.
     auto *P = *M->param_begin();
     llvm::raw_string_ostream UOS(Unpack);
     QualType PTy = P->getType();
-    // @mulle-objc@ tiny-struct single-param unpack >
+    // @mulle-objc@ voidptr-packed single-param unpack >
     if (M->isMetaABIVoidPointerParam()) {
-      // _param IS the struct value packed into the void* slot (not a pointer).
-      // This is set only when: single tiny-struct param + void return.
-      UOS << "  " << PrintTypeDecl(PTy, P->getNameAsString()) << ";\n";
-      UOS << "  *(void **)&" << P->getNameAsString() << " = _param;\n";
+      if (PTy->isIntegralOrEnumerationType() ||
+          PTy->isAnyPointerType() || PTy->isObjCObjectPointerType()) {
+        UOS << "  " << PrintTypeDecl(PTy, P->getNameAsString()) << " = "
+            << MulleObjCMetaABIPackedValueExpr(PTy, PrintType(PTy), "_param")
+            << ";\n";
+      } else {
+        // Records/FP values are packed bit-for-bit into the slot.
+        UOS << "  " << PrintTypeDecl(PTy, P->getNameAsString()) << ";\n";
+        UOS << "  *(void **)&" << P->getNameAsString() << " = _param;\n";
+      }
     } else {
       UOS << "  " << PrintTypeDecl(PTy, P->getNameAsString())
           << " = *(" << PrintTypeDecl(Context->getPointerType(PTy), "") << ")_param;\n";
     }
-    // @mulle-objc@ tiny-struct single-param unpack <
+    // @mulle-objc@ voidptr-packed single-param unpack <
   }
 
   // @mulle-objc@ use OBJC_CLASS_ prefix for class typedef >
@@ -3557,20 +3688,33 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
   } else if (NumArgs == 1) {
     QualType ArgTy = E->getArg(0)->getType();
     std::string ArgText = MulleObjCRewrittenMessageArgument(Rewrite, E->getArg(0), *Context);
+    bool isPacked = false;
+    if (auto *MD = E->getMethodDecl())
+      isPacked = MD->isMetaABIVoidPointerParam();
     if (ArgTy->isRecordType()) {
       // Struct/union: use a named temp to avoid compound-literal field-init confusion
       static unsigned TmpCount = 0;
       std::string tmpName = "_mulle_p" + std::to_string(TmpCount++);
       OS << "({ " << PrintType(ArgTy) << " " << tmpName << " = " << ArgText << "; ";
-      // @mulle-objc@ tiny-struct single-arg call >
-      // isMetaABIVoidPointerParam: single tiny-struct param + void return — the
-      // runtime packs the struct value into the void* slot. Use void** pun to pack.
-      bool isTiny = false;
-      if (auto *MD = E->getMethodDecl())
-        isTiny = MD->isMetaABIVoidPointerParam();
-      buildCall(isTiny ? "*(void **)&" + tmpName : "&" + tmpName);
-      // @mulle-objc@ tiny-struct single-arg call <
+      // @mulle-objc@ voidptr-packed single-arg call >
+      // A voidptr-compatible single parameter is packed by value into the
+      // MetaABI slot. Use a void** pun to pack the struct bits.
+      buildCall(isPacked ? "*(void **)&" + tmpName : "&" + tmpName);
+      // @mulle-objc@ voidptr-packed single-arg call <
       OS << "; })";
+    } else if (isPacked) {
+      if (ArgTy->isIntegralOrEnumerationType()) {
+        buildCall("(void *)(intptr_t)(" + ArgText + ")");
+      } else if (ArgTy->isAnyPointerType() || ArgTy->isObjCObjectPointerType()) {
+        buildCall("(void *)(" + ArgText + ")");
+      } else {
+        // Floating point/vector: pack the object representation into the slot.
+        static unsigned TmpCount = 0;
+        std::string tmpName = "_mulle_p" + std::to_string(TmpCount++);
+        OS << "({ " << PrintType(ArgTy) << " " << tmpName << " = " << ArgText << "; ";
+        buildCall("*(void **)&" + tmpName);
+        OS << "; })";
+      }
     } else {
       buildCall("&(" + PrintType(ArgTy) + "){ " + ArgText + " }");
     }
@@ -3798,8 +3942,8 @@ void RewriteMulleObjC::RewriteInvocationExpr(ObjCInvocationExpr *E) {
   llvm::raw_string_ostream OS(Out);
 
   auto SubText = [&](Expr *Sub) -> std::string {
-    CharSourceRange R = CharSourceRange::getTokenRange(Sub->getSourceRange());
-    return Rewrite.getRewrittenText(R);
+    return Rewrite.getRewrittenText(
+        MulleObjCSpellingRange(Rewrite, Sub->getSourceRange()));
   };
 
   if (E->isExplicit()) {
@@ -4157,6 +4301,11 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
       if (!PD->isReadOnly() && !D->getClassMethod(PD->getSetterName())) {
         Selector SetterSel = PD->getSetterName();
         std::string CName = MakeCName(SetterSel);
+        bool Packed = !Context->typeNeedsMetaABIAlloca(PD->getType(), true);
+        std::string ParamValue =
+            Packed ? MulleObjCMetaABIPackedValueExpr(PD->getType(), TypeName,
+                                                     "_param")
+                   : "*(" + TypeName + " *)_param";
         CProps << "static void *" << CName
                << "(void *self, mulle_objc_methodid_t _cmd, void *_param)\n"
                << "{\n"
@@ -4165,7 +4314,7 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
                << "   p = (" << TypeName
                << " *) ((char *) self + MULLE_OBJC_CLASSPAIR_IVAR_BASE + "
                << Offset << ");\n"
-               << "   *p = *(" << TypeName << " *) _param;\n"
+               << "   *p = " << ParamValue << ";\n"
                << "   mulle_objc_infraclass_unlock_classproperty( self);\n"
                << "   return( 0);\n"
                << "}\n\n";
