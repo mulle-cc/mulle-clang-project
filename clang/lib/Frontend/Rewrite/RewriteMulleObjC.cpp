@@ -11,14 +11,21 @@
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Lex/Lexer.h"
+#include "clang/Lex/MacroArgs.h"
 #include "clang/Lex/PPCallbacks.h"
+#include "clang/Lex/Pragma.h"
 #include "clang/Lex/Preprocessor.h"
+#include "clang/Lex/PreprocessorOptions.h"
 #include "clang/Lex/Token.h"
+#include "clang/Lex/TokenLexer.h"
 #include <algorithm>
 #include "clang/Basic/TokenKinds.h"
+#include "clang/Frontend/FrontendActions.h"
 #include "clang/Rewrite/Core/Rewriter.h"
 #include "clang/Rewrite/Frontend/ASTConsumers.h"
+#include "clang/Rewrite/Frontend/FrontendActions.h"
 #include "llvm/Support/ConvertUTF.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/Path.h"
 #include <memory>
@@ -103,9 +110,8 @@ public:
     }
 
     // Only track imports from main file or from other #import'd files.
-    // Angled imports (#import <Foo/Foo.h>) are framework/library headers — drop.
-    if (IsAngled) return;
-
+    // Both quoted and angled imports are tracked; angled imports are not
+    // C includes and their headers may contain further #import directives.
     if (fromFID == MainFID || ImportedFIDs.count(fromFID))
       Pending_.push_back({ HashLoc, std::string(File->getName()), IsAngled, fromFID });
   }
@@ -174,6 +180,14 @@ public:
         continue;
 
       const char *Start = SM.getCharacterData(At);
+      // The token location can point at the identifier after the leading '@'.
+      // Include the '@' so the whole directive disappears from the macro body.
+      const char *FileStart = SM.getCharacterData(
+          SM.getLocForStartOfFile(SM.getFileID(At)));
+      if (Start > FileStart && Start[ -1] == '@')
+        --Start;
+      SourceLocation ReplaceAt =
+          At.getLocWithOffset(Start - SM.getCharacterData(At));
       const char *P     = Start;
       while (*P && *P != '\n' && *P != '\r' && *P != ';')
         ++P;
@@ -190,43 +204,354 @@ public:
           --End;
       }
       if (End > Start)
-        Rewrite.ReplaceText(At, End - Start, " ");
+        Rewrite.ReplaceText(ReplaceAt, End - Start, " ");
     }
   }
 };
 // @mulle-objc@ dependency directive in macro bodies <
 
+// @mulle-objc@ emit-c selective macro expansion >
+//
+// Macros that must be expanded before rewriting opt in explicitly:
+//
+//   #pragma mulle_objc_macro_push
+//   #define NS_DURING ...
+//   #pragma mulle_objc_macro_pop
+//
+// Every macro defined while the push/pop depth is nonzero is expanded at its
+// top-level uses in the main file.  Macros defined outside those regions stay
+// untouched, so configuration macros and assert-style wrappers are preserved
+// without AST-based guessing.
+struct MulleMacroExpansionInfo {
+  unsigned Start = 0;
+  unsigned Length = 0;
+  std::string Text;
+};
+
+struct MulleMacroExpansionState {
+  FileID MainFID;
+  std::set<const MacroInfo *> ForcedMacros;
+  std::vector<MulleMacroExpansionInfo> Expansions;
+  unsigned PragmaDepth = 0;
+};
+
+static bool MulleTokenIsObjCAtKeyword(const Token &T) {
+  return T.getObjCKeywordID() != tok::objc_not_keyword;
+}
+
+static std::string MulleTokenSpelling(Preprocessor &PP, const Token &T) {
+  std::string Spelling = PP.getSpelling(T);
+  if (MulleTokenIsObjCAtKeyword(T) &&
+      (Spelling.empty() || Spelling[0] != '@'))
+    Spelling.insert(Spelling.begin(), '@');
+  return Spelling;
+}
+
+class MulleMacroPragmaHandler : public PragmaHandler {
+  MulleMacroExpansionState &State;
+  bool IsPush;
+
+public:
+  MulleMacroPragmaHandler(StringRef Name, MulleMacroExpansionState &State,
+                          bool IsPush)
+      : PragmaHandler(Name), State(State), IsPush(IsPush) {}
+
+  void HandlePragma(Preprocessor &, PragmaIntroducer, Token &) override {
+    if (IsPush)
+      ++State.PragmaDepth;
+    else if (State.PragmaDepth)
+      --State.PragmaDepth;
+  }
+};
+
+static std::string
+MulleBuildMacroExpansionText(Preprocessor &PP, const MacroInfo *MI,
+                             SourceLocation End, const Token &MacroNameTok,
+                             const MacroArgs *Args) {
+  std::vector<Token> ArgToks;
+  if (Args) {
+    for (unsigned I = 0, E = Args->getNumMacroArguments(); I != E; ++I) {
+      const Token *Arg = Args->getUnexpArgument(I);
+      unsigned Len = MacroArgs::getArgLength(Arg);
+      ArgToks.insert(ArgToks.end(), Arg, Arg + Len + 1);
+    }
+  }
+
+  auto Deleter = [&PP](MacroArgs *A) {
+    if (A)
+      A->destroy(PP);
+  };
+  std::unique_ptr<MacroArgs, decltype(Deleter)> Cloned(nullptr, Deleter);
+  if (MI->isFunctionLike())
+    Cloned.reset(MacroArgs::create(
+        MI, ArgToks, Args ? Args->isVarargsElidedUse() : false, PP));
+
+  Token NameTok = MacroNameTok;
+  TokenLexer TL(NameTok, End, const_cast<MacroInfo *>(MI),
+                MI->isFunctionLike() ? Cloned.release() : nullptr, PP);
+
+  std::string Text;
+  bool PendingAt = false;
+  for (;;) {
+    if (!TL.peekNextPPToken())
+      break;
+    Token T;
+    if (!TL.Lex(T))
+      break;
+    if (T.is(tok::eof))
+      break;
+    if (T.is(tok::at)) {
+      PendingAt = true;
+      continue;
+    }
+    bool IsObjCKeyword = MulleTokenIsObjCAtKeyword(T);
+    if (!Text.empty() && T.hasLeadingSpace() && !PendingAt)
+      Text.push_back(' ');
+    if (PendingAt && !IsObjCKeyword)
+      Text.push_back('@');
+    Text += MulleTokenSpelling(PP, T);
+    PendingAt = false;
+  }
+  return Text;
+}
+
+class MulleMacroExpansionRecorder : public PPCallbacks {
+  SourceManager &SM;
+  Preprocessor &PP;
+  MulleMacroExpansionState &State;
+
+public:
+  MulleMacroExpansionRecorder(SourceManager &SM, Preprocessor &PP,
+                              MulleMacroExpansionState &State)
+      : SM(SM), PP(PP), State(State) {}
+
+  void MacroDefined(const Token &, const MacroDirective *MD) override {
+    if (!State.PragmaDepth || !MD)
+      return;
+    const MacroInfo *MI = MD->getMacroInfo();
+    if (MI && !MI->isBuiltinMacro())
+      State.ForcedMacros.insert(MI);
+  }
+
+  void MacroExpands(const Token &MacroNameTok, const MacroDefinition &MD,
+                    SourceRange Range, const MacroArgs *Args) override {
+    const MacroInfo *MI = MD.getMacroInfo();
+    if (!MI || MI->isBuiltinMacro() || !State.ForcedMacros.count(MI))
+      return;
+
+    SourceLocation Begin = Range.getBegin();
+    SourceLocation End = Range.getEnd();
+    if (!Begin.isValid() || !End.isValid())
+      return;
+    if (SM.getFileID(Begin) != State.MainFID ||
+        SM.getFileID(End) != State.MainFID)
+      return;
+    if (SM.isMacroBodyExpansion(Begin) || SM.isMacroArgExpansion(Begin))
+      return;
+
+    unsigned Start = SM.getFileOffset(Begin);
+    SourceLocation EndAfter =
+        Lexer::getLocForEndOfToken(End, 0, SM, PP.getLangOpts());
+    if (!EndAfter.isValid())
+      EndAfter = End;
+    unsigned Limit = SM.getFileOffset(EndAfter);
+    if (Limit <= Start)
+      return;
+
+    std::string Text =
+        MulleBuildMacroExpansionText(PP, MI, End, MacroNameTok, Args);
+    if (Text.empty())
+      return;
+
+    State.Expansions.push_back({Start, Limit - Start, std::move(Text)});
+  }
+};
+
+class MulleMacroPreprocessAction : public PreprocessOnlyAction {
+  MulleMacroExpansionState &State;
+
+public:
+  explicit MulleMacroPreprocessAction(MulleMacroExpansionState &State)
+      : State(State) {}
+
+protected:
+  void ExecuteAction() override {
+    CompilerInstance &CI = getCompilerInstance();
+    Preprocessor &PP = CI.getPreprocessor();
+    State.MainFID = CI.getSourceManager().getMainFileID();
+
+    // PreprocessOnlyAction calls PP.IgnorePragmas(), but named handlers still
+    // take precedence, so the opt-in pragmas remain active.
+    PP.AddPragmaHandler(new MulleMacroPragmaHandler(
+        "mulle_objc_macro_push", State, true));
+    PP.AddPragmaHandler(new MulleMacroPragmaHandler(
+        "mulle_objc_macro_pop", State, false));
+    PP.addPPCallbacks(std::make_unique<MulleMacroExpansionRecorder>(
+        CI.getSourceManager(), PP, State));
+
+    PreprocessOnlyAction::ExecuteAction();
+  }
+};
+
+static bool MulleApplyMacroExpansions(std::string &Text,
+                                      const MulleMacroExpansionState &State) {
+  if (State.Expansions.empty())
+    return false;
+
+  std::vector<const MulleMacroExpansionInfo *> Sorted;
+  Sorted.reserve(State.Expansions.size());
+  for (const auto &Info : State.Expansions)
+    Sorted.push_back(&Info);
+
+  std::sort(Sorted.begin(), Sorted.end(),
+            [](const MulleMacroExpansionInfo *L,
+               const MulleMacroExpansionInfo *R) {
+              return L->Start > R->Start;
+            });
+
+  bool Changed = false;
+  unsigned LastStart = ~0U;
+  for (const MulleMacroExpansionInfo *Info : Sorted) {
+    if (Info->Start == LastStart)
+      continue;
+    if (Info->Start + Info->Length > Text.size())
+      continue;
+    // Applied ranges are visited from right to left.  Reject an overlapping
+    // range instead of corrupting the text with a stale offset.
+    if (Info->Start + Info->Length > LastStart)
+      continue;
+    Text.replace(Info->Start, Info->Length, Info->Text);
+    LastStart = Info->Start;
+    Changed = true;
+  }
+  return Changed;
+}
+
+static bool MulleIsMacroPragmaLine(StringRef Line) {
+  Line = Line.ltrim(" \t\r");
+  if (!Line.consume_front("#"))
+    return false;
+  Line = Line.ltrim(" \t");
+  if (!Line.consume_front("pragma"))
+    return false;
+  Line = Line.ltrim(" \t");
+  Line = Line.substr(0, Line.find_first_of(" \t\r"));
+  return Line == "mulle_objc_macro_push" ||
+         Line == "mulle_objc_macro_pop";
+}
+
+static void MulleStripMacroPragmas(std::string &Text) {
+  std::string Out;
+  Out.reserve(Text.size());
+
+  size_t Pos = 0;
+  while (Pos < Text.size()) {
+    size_t LineEnd = Text.find('\n', Pos);
+    size_t Limit = (LineEnd == std::string::npos) ? Text.size() : LineEnd;
+    StringRef Line(Text.data() + Pos, Limit - Pos);
+    if (!MulleIsMacroPragmaLine(Line)) {
+      Out.append(Text, Pos, Line.size());
+      if (LineEnd != std::string::npos)
+        Out.push_back('\n');
+    }
+    if (LineEnd == std::string::npos)
+      break;
+    Pos = LineEnd + 1;
+  }
+  Text = std::move(Out);
+}
+
+static bool MulleMacroReadMainFile(CompilerInstance &CI,
+                                   StringRef MainFileName,
+                                   std::string &Text) {
+  for (const auto &Remapped : CI.getPreprocessorOpts().RemappedFileBuffers) {
+    if (StringRef(Remapped.first) == MainFileName) {
+      Text = Remapped.second->getBuffer().str();
+      return true;
+    }
+  }
+
+  auto BufferOrErr = CI.getFileManager().getBufferForFile(MainFileName);
+  if (!BufferOrErr)
+    return false;
+  Text = (*BufferOrErr)->getBuffer().str();
+  return true;
+}
+
+static bool MulleMacroExpandMainFile(CompilerInstance &CI,
+                                     StringRef MainFileName,
+                                     std::string &Text, bool &Changed,
+                                     const CompilerInvocation &Invocation) {
+  static constexpr unsigned MaxExpansionPasses = 32;
+  Changed = false;
+  for (unsigned Iteration = 0; Iteration != MaxExpansionPasses; ++Iteration) {
+    MulleMacroExpansionState State;
+    auto Buffer =
+        llvm::MemoryBuffer::getMemBufferCopy(Text, MainFileName);
+
+    auto PreprocessInvocation =
+        std::make_shared<CompilerInvocation>(Invocation);
+    PreprocessInvocation->getPreprocessorOpts().RetainRemappedFileBuffers =
+        true;
+    PreprocessInvocation->getPreprocessorOpts().addRemappedFile(
+        MainFileName, Buffer.get());
+
+    CompilerInstance PreprocessCI(PreprocessInvocation);
+    PreprocessCI.setVirtualFileSystem(CI.getVirtualFileSystemPtr());
+    PreprocessCI.createDiagnostics(new IgnoringDiagConsumer());
+
+    MulleMacroPreprocessAction Action(State);
+    if (!PreprocessCI.ExecuteAction(Action))
+      return false;
+
+    if (!MulleApplyMacroExpansions(Text, State))
+      break;
+    Changed = true;
+  }
+  return true;
+}
+
+// @mulle-objc@ emit-c selective macro expansion <
+
 // @mulle-objc@ copy cstring property >
 //
-// Emit the '.bits' initializer of a property for the C output.
-//
-// Only the cstring bit is emitted, plus setterclear: dealloc then calls this
-// property's own setter with NULL, which the emitted cstring setter honours
-// by freeing the duplicate. The other bits of codegen are left out because
-// the synthesized C accessor stubs plainly assign:
-//
-//   - 'copy' (0x10) routes the property through NSCopyingWithAllocator's
-//     walk, which for now clears the source ivar and never writes back,
-//   - 'autoreleaseclear' (0x20000) is only reached when there is no setter
-//     and would autorelease a value that the stub never retained (readonly
-//     retaining object properties).
+// Emit the '.bits' initializer of a property for the C output. Keep this in
+// sync with CGObjCMulleRuntime::GeneratePropertyList, otherwise the emitted C
+// loadinfo describes different property semantics than the native path.
 //
 static std::string
 MulleObjCPropertyBitsInitializer( const ObjCPropertyDecl *PD, uint32_t setterId)
 {
   std::string   S;
   uint32_t      bits;
+  auto          attrs      = PD->getPropertyAttributes();
+  auto          nullability = PD->getType()->getNullability();
 
-  if( ! (PD->getPropertyAttributes() & ObjCPropertyAttribute::kind_copy_cstring))
+  bits  = (attrs & ObjCPropertyAttribute::kind_readonly)        ? 0x00001 : 0x0;
+  bits |= (attrs & ObjCPropertyAttribute::kind_retain)          ? 0x00008 : 0x0;
+  if( ! (attrs & ObjCPropertyAttribute::kind_copy_cstring))
+    bits |= (attrs & ObjCPropertyAttribute::kind_copy)          ? 0x00010 : 0x0;
+  bits |= (attrs & ObjCPropertyAttribute::kind_copy_cstring)    ? 0x200000 : 0x0;
+  bits |= (nullability == NullabilityKind::NonNull)             ? 0x00080 : 0x0;
+  bits |= (attrs & ObjCPropertyAttribute::kind_class)           ? 0x00200 : 0x0;
+  bits |= (attrs & ObjCPropertyAttribute::kind_dynamic)         ? 0x00400 : 0x0;
+  bits |= (attrs & ObjCPropertyAttribute::kind_forward)          ? 0x100000 : 0x0;
+  bits |= (attrs & ObjCPropertyAttribute::kind_nonserializable) ? 0x00800 : 0x0;
+  bits |= (attrs & ObjCPropertyAttribute::kind_container)       ? 0x01000 : 0x0;
+  bits |= (attrs & ObjCPropertyAttribute::kind_relationship)    ? 0x02000 : 0x0;
+  bits |= (attrs & ObjCPropertyAttribute::kind_observable)      ? 0x04000 : 0x0;
+  bits |= (attrs & ObjCPropertyAttribute::kind_noautorelease)   ? 0x08000 : 0x0;
+
+  if( PD->getType()->hasPointerRepresentation())
+  {
+    if( setterId && nullability != NullabilityKind::NonNull)
+      bits |= 0x10000;  // release via setter possible
+    if( PD->getType()->hasObjCPointerRepresentation() && PD->isRetaining())
+      bits |= 0x20000;  // release via -autorelease possible
+  }
+
+  if( ! bits)
     return S;
-
-  bits = 0x200000;  // _mulle_objc_property_cstring
-
-  // release via the setter is possible
-  // (0x10000 is _mulle_objc_property_setterclear)
-  //
-  if( setterId && PD->getType()->getNullability() != NullabilityKind::NonNull)
-    bits |= 0x10000;
 
   llvm::raw_string_ostream L(S);
   L << ",\n           .bits       = 0x";
@@ -243,12 +568,29 @@ MulleObjCPropertyBitsInitializer( const ObjCPropertyDecl *PD, uint32_t setterId)
 // comes out empty. Emit a '0' initializer instead, because an empty one is
 // invalid C ('&(T){ }' is rejected by e.g. tcc).
 //
-static std::string
+static SourceRange
+MulleObjCSpellingRange(Rewriter &Rewrite, SourceRange R)
+{
+  SourceManager &SM = Rewrite.getSourceMgr();
+  SourceLocation Begin = R.getBegin();
+  SourceLocation End   = R.getEnd();
+  if (Begin.isValid() &&
+      (SM.isMacroArgExpansion(Begin) || SM.isMacroBodyExpansion(Begin))) {
+    SourceLocation SpellBegin = SM.getSpellingLoc(Begin);
+    SourceLocation SpellEnd   = SM.getSpellingLoc(End);
+    if (SpellBegin.isValid() && SpellEnd.isValid())
+      return SourceRange(SpellBegin, SpellEnd);
+  }
+  return R;
+}
+
+std::string
 MulleObjCRewrittenMessageArgument( Rewriter &Rewrite, const Expr *Arg, ASTContext &Context)
 {
   std::string   S;
 
-  S = Rewrite.getRewrittenText( Arg->getSourceRange());
+  S = Rewrite.getRewrittenText(
+      MulleObjCSpellingRange(Rewrite, Arg->getSourceRange()));
   if( ! S.empty())
     return S;
 
@@ -258,6 +600,97 @@ MulleObjCRewrittenMessageArgument( Rewriter &Rewrite, const Expr *Arg, ASTContex
 }
 // @mulle-objc@ nil/NULL message argument <
 
+
+// @mulle-objc@ emit-c: escape emitted C strings >
+static std::string MulleObjCEscapeCString(StringRef Text) {
+  std::string Out;
+  Out.reserve(Text.size());
+  for (char C : Text) {
+    if (C == '\\' || C == '"')
+      Out += '\\';
+    Out += C;
+  }
+  return Out;
+}
+// @mulle-objc@ emit-c: escape emitted C strings <
+
+// @mulle-objc@ emit-c: @defs() in expression types >
+// @defs() in a cast or a macro body never appears as a declaration node. The
+// textual spelling is identical in every form, so replace what the AST pass
+// did not reach.
+static void RewriteMulleObjCDefs(std::string &Text) {
+  size_t Pos = 0;
+  while ((Pos = Text.find("@defs", Pos)) != std::string::npos) {
+    size_t P = Pos + 5;
+    while (P < Text.size() && (Text[P] == ' ' || Text[P] == '\t'))
+      ++P;
+    if (P >= Text.size() || Text[P] != '(') {
+      Pos += 5;
+      continue;
+    }
+    ++P;
+    while (P < Text.size() && (Text[P] == ' ' || Text[P] == '\t' ||
+                               Text[P] == '\n' || Text[P] == '\r'))
+      ++P;
+    size_t NameStart = P;
+    while (P < Text.size() &&
+           (std::isalnum((unsigned char) Text[P]) || Text[P] == '_'))
+      ++P;
+    if (P == NameStart) {
+      Pos += 5;
+      continue;
+    }
+    std::string Name = Text.substr(NameStart, P - NameStart);
+    while (P < Text.size() && (Text[P] == ' ' || Text[P] == '\t'))
+      ++P;
+    if (P >= Text.size() || Text[P] != ')') {
+      Pos += 5;
+      continue;
+    }
+    ++P;
+    std::string Replacement = "OBJC_CLASS_" + Name + "_IVARS";
+    Text.replace(Pos, P - Pos, Replacement);
+    Pos += Replacement.size();
+  }
+}
+// @mulle-objc@ emit-c: @defs() in expression types <
+
+// @mulle-objc@ inline header rewriting: insert after includes >
+static size_t MulleObjCInsertAfterLastInclude(const std::string &Text) {
+  size_t InsertAt = 0;
+  size_t Pos      = 0;
+  while (Pos < Text.size()) {
+    size_t LineEnd = Text.find('\n', Pos);
+    if (LineEnd == std::string::npos)
+      LineEnd = Text.size();
+    size_t First = Text.find_first_not_of(" \t", Pos);
+    if (First != std::string::npos && First < LineEnd && Text[First] == '#') {
+      size_t Keyword = First + 1;
+      while (Keyword < LineEnd &&
+             (Text[Keyword] == ' ' || Text[Keyword] == '\t'))
+        ++Keyword;
+      size_t Length = 0;
+      if (Text.compare(Keyword, 7, "include") == 0)
+        Length = 7;
+      else if (Text.compare(Keyword, 6, "import") == 0)
+        Length = 6;
+      if (Length) {
+        size_t After = Keyword + Length;
+        if (After == LineEnd ||
+            !(std::isalnum((unsigned char) Text[After]) || Text[After] == '_'))
+          InsertAt = (LineEnd < Text.size()) ? LineEnd + 1 : LineEnd;
+      }
+    }
+    Pos = (LineEnd < Text.size()) ? LineEnd + 1 : Text.size();
+  }
+  return InsertAt;
+}
+// @mulle-objc@ inline header rewriting: insert after includes <
+
+
+// @mulle-objc@ emit-c: nested ObjC types in function pointers >
+static bool MulleObjCTypeNeedsRewrite(QualType T);
+// @mulle-objc@ emit-c: nested ObjC types in function pointers <
 
 class RewriteMulleObjC : public ASTConsumer {
   Rewriter                    Rewrite;
@@ -278,15 +711,28 @@ class RewriteMulleObjC : public ASTConsumer {
   std::vector<ObjCImplementationDecl *> LoadClasses;
   std::vector<ObjCCategoryImplDecl *>   LoadCategories;
   std::set<std::string>       EmittedIvarStructs;
+  // @mulle-objc@ emit-c: class names used as C types >
+  std::set<std::string>       KnownClasses;
+  std::set<std::string>       NeededClassTypes;
+  // @mulle-objc@ emit-c: class names used as C types <
+  // @mulle-objc@ emit-c: type loc replacement dedup >
+  std::set<std::pair<unsigned, unsigned>> RewrittenTypeRanges;
+  // @mulle-objc@ emit-c: type loc replacement dedup <
   struct SuperEntry { uint32_t superid; std::string name; uint32_t classid; uint32_t methodid; };
   std::vector<SuperEntry>     LoadSupers; // collected [super msg] calls
   bool                        HasObjCContent = false; // any ObjC seen?
   // @mulle-objc@ inline header rewriting >
   std::vector<ImportEntry>    Imports;   // #import directives from main file
+  // @mulle-objc@ emit-c: macro argument replacements >
+  std::set<std::pair<unsigned, unsigned>> RewrittenMacroRanges;
+  // @mulle-objc@ emit-c: macro argument replacements <
   // @mulle-objc@ inline header rewriting <
   // @mulle-objc@ autoreleasepool rewrite >
   bool                        NeedsAutoreleasePool = false;
   // @mulle-objc@ autoreleasepool rewrite <
+  // @mulle-objc@ emit-c: @synchronized and literal expressions >
+  bool                        NeedsSynchronized = false;
+  // @mulle-objc@ emit-c: @synchronized and literal expressions <
 
 public:
   RewriteMulleObjC(const std::string &InFile,
@@ -329,14 +775,6 @@ public:
     else
       Result = SM->getBufferData(SM->getMainFileID()).str();
 
-    // @mulle-objc@ inline header rewriting (splice happens later, after post-processing) <
-    // If the source used mulle-sde import.h (now dropped), we still need the
-    // runtime header. Emit it unconditionally — the include guard makes
-    // double-inclusion safe.
-    if (!LangOpts.ObjCNoRuntimeHeader &&
-        Result.find("#include <mulle-objc-runtime/mulle-objc-runtime.h>") == std::string::npos)
-      Result.insert(0, "#include <mulle-objc-runtime/mulle-objc-runtime.h>\n");
-
     // Prepend TPS/FCS/TAO defines at the very top of the output so the C
     // output is self-contained regardless of whether the runtime header is
     // included directly or transitively via a user header.
@@ -344,6 +782,15 @@ public:
     // emit unconditionally.
     // @mulle-objc@ emit correct TPS/FCS/TAO based on lang options >
     {
+      // __OBJC__ is deliberately not defined: GCC's C headers change
+      // declarations when it is set. GCC also rejects the clang-only
+      // mulle_confined_loop attribute that __MULLE_OBJC__ turns on.
+      std::string objc = "#ifndef __MULLE_OBJC__\n# define __MULLE_OBJC__ 1\n#endif\n"
+                         "#if defined( __GNUC__) && ! defined( __clang__)\n"
+                         "# ifndef MULLE_OBJC_NO_CONFINED_LOOP\n"
+                         "#  define MULLE_OBJC_NO_CONFINED_LOOP 1\n"
+                         "# endif\n"
+                         "#endif\n";
       std::string tps = LangOpts.ObjCDisableTaggedPointers
           ? "#ifndef __MULLE_OBJC_NO_TPS__\n# define __MULLE_OBJC_NO_TPS__\n#endif\n"
           : "#ifndef __MULLE_OBJC_TPS__\n# define __MULLE_OBJC_TPS__\n#endif\n";
@@ -353,7 +800,7 @@ public:
       std::string tao = LangOpts.ObjCEnableThreadAffineObjects
           ? "#ifndef __MULLE_OBJC_TAO__\n# define __MULLE_OBJC_TAO__\n#endif\n"
           : "#ifndef __MULLE_OBJC_NO_TAO__\n# define __MULLE_OBJC_NO_TAO__\n#endif\n";
-      Result.insert(0, tps + fcs + tao);
+      Result.insert(0, objc + tps + fcs + tao);
     }
     // @mulle-objc@ emit correct TPS/FCS/TAO based on lang options <
 
@@ -378,100 +825,10 @@ public:
     }
 
     if (!NSStringDefs.empty()) {
-      // Insert static NSConstantString globals after the last #include line
-      size_t pos = Result.rfind("\n#include");
-      if (pos != std::string::npos) {
-        pos = Result.find('\n', pos + 1) + 1;
-        Result.insert(pos, NSStringDefs);
-      } else {
-        Result = NSStringDefs + Result;
-      }
-    }
-    // Insert fastenumeration header if needed (for mulle_objc_enumeration_mutation)
-    if (Result.find("mulle_objc_enumeration_mutation") != std::string::npos ||
-        Result.find("NSFastEnumerationState") != std::string::npos) {
-      size_t pos = Result.rfind("\n#include");
-      if (pos != std::string::npos)
-        pos = Result.find('\n', pos + 1) + 1;
-      else if (Result.substr(0, 8) == "#include")
-        pos = Result.find('\n') + 1;
-      else
-        pos = 0;
-      Result.insert(pos,
-        "#include <mulle-objc-runtime/mulle-objc-fastenumeration.h>\n"
-        "#ifndef NSUInteger\n"
-        "typedef unsigned long NSUInteger;\n"
-        "#endif\n"
-        "#ifndef NSFastEnumerationState\n"
-        "typedef struct { NSUInteger state; void **itemsPtr; NSUInteger *mutationsPtr; NSUInteger extra[5]; } NSFastEnumerationState;\n"
-        "#define NSFastEnumerationState NSFastEnumerationState\n"
-        "#endif\n");
+      // Insert static NSConstantString globals after the last include/import.
+      Result.insert(MulleObjCInsertAfterLastInclude(Result), NSStringDefs);
     }
 
-    // @mulle-objc@ autoreleasepool rewrite >
-    // Emit pool push helper if @autoreleasepool was used.
-    // NSAutoreleasePool.h can't be included in plain C, so we emit the
-    // required struct and inline function directly.
-    // @mulle-objc@ skip injected pool ABI when an imported header provides it >
-    bool HavePoolDefinitions = false;
-    {
-      std::function<void(const std::vector<ImportEntry> &)> ScanImports =
-          [&](const std::vector<ImportEntry> &Entries) {
-            for (const auto &E : Entries) {
-              const RewriteBuffer &B = Rewrite.getEditBuffer(E.FID);
-              std::string T(B.begin(), B.end());
-              if (T.find("struct _mulle_objc_poolconfiguration") !=
-                      std::string::npos ||
-                  T.find("struct _mulle_objc_threadfoundationinfo") !=
-                      std::string::npos)
-                HavePoolDefinitions = true;
-              ScanImports(E.Children);
-            }
-          };
-      ScanImports(Imports);
-    }
-    if (NeedsAutoreleasePool && !HavePoolDefinitions) {
-    // @mulle-objc@ skip injected pool ABI when an imported header provides it <
-      size_t pos = Result.rfind("\n#include");
-      if (pos != std::string::npos)
-        pos = Result.find('\n', pos + 1) + 1;
-      else
-        pos = 0;
-      Result.insert(pos,
-        "struct _mulle_objc_poolconfiguration\n"
-        "{\n"
-        "   void  (*autoreleaseObject)( struct _mulle_objc_poolconfiguration *, void *);\n"
-        "   void  (*autoreleaseObjects)( struct _mulle_objc_poolconfiguration *, void **, unsigned long, unsigned long);\n"
-        "   void  *tail;\n"
-        "   void  *poolClass;\n"
-        "   void  *(*push)( struct _mulle_objc_poolconfiguration *);\n"
-        "   void  (*pop)( struct _mulle_objc_poolconfiguration *, void *pool);\n"
-        "   int   releasing;\n"
-        "   int   trace;\n"
-        "   unsigned int maxObjects;\n"
-        "   void  *object_map;\n"
-        "   void  *_object_map[2];\n"
-        "};\n"
-        "struct _mulle_objc_threadfoundationinfo\n"
-        "{\n"
-        "   struct _mulle_objc_poolconfiguration poolconfig;\n"
-        "   void *instance_allocator;\n"
-        "};\n"
-        "extern struct _mulle_objc_threadfoundationinfo *\n"
-        "   mulle_objc_thread_get_threadfoundationinfo( struct _mulle_objc_universe *);\n"
-        "static inline void *_MulleAutoreleasePoolPush( mulle_objc_universeid_t universeid)\n"
-        "{\n"
-        "   struct _mulle_objc_universe              *universe;\n"
-        "   struct _mulle_objc_threadfoundationinfo  *foundation;\n"
-        "   struct _mulle_objc_poolconfiguration     *config;\n"
-        "   universe   = mulle_objc_global_get_universe_inline( universeid);\n"
-        "   if( !universe) return( NULL);\n"
-        "   foundation = mulle_objc_thread_get_threadfoundationinfo( universe);\n"
-        "   config     = &foundation->poolconfig;\n"
-        "   return( (*config->push)( config));\n"
-        "}\n");
-    }
-    // @mulle-objc@ autoreleasepool rewrite <
 
     // Insert call-function macros after the last #include — only if ObjC was used.
     // These select inline vs non-inline variants based on optimization level,
@@ -546,12 +903,8 @@ public:
         macros = "#include <mulle-objc-runtime/mulle-metaabi-call.h>\n" + macros;
       // @mulle-objc@ --mulle-objc-portable-call: include metaabi-call header <
 
-      size_t pos = Result.rfind("\n#include");
-      if (pos != std::string::npos)
-        pos = Result.find('\n', pos + 1) + 1;
-      else
-        pos = 0;
-      Result.insert(pos, macros);
+      // Put the call macros before any spliced header that may use them.
+      Result.insert(0, macros);
     }
 
     // @mulle-objc@ inline header rewriting >
@@ -571,6 +924,9 @@ public:
         }
         return nullptr;
       };
+      // @mulle-objc@ inline header rewriting: splice each file once >
+      std::set<FileID> SplicedFIDs;
+      // @mulle-objc@ inline header rewriting: splice each file once <
       std::function<std::string(const std::string &, const std::vector<ImportEntry> &)>
       SpliceImports = [&](const std::string &Text,
                           const std::vector<ImportEntry> &Entries) -> std::string
@@ -578,8 +934,34 @@ public:
         std::string Spliced;
         Spliced.reserve(Text.size() * 2);
         size_t pos = 0;
+        // Preprocessor directives may have whitespace after '#', as in
+        // "#  import". Only accept '#' as the first non-whitespace on a line.
+        auto FindImportDirective = [](const std::string &T,
+                                      size_t From) -> size_t {
+          size_t Hash = From;
+          while ((Hash = T.find('#', Hash)) != std::string::npos) {
+            size_t LineStart = T.rfind('\n', Hash);
+            LineStart = (LineStart == std::string::npos) ? 0 : LineStart + 1;
+            if (T.find_first_not_of(" \t", LineStart) != Hash) {
+              ++Hash;
+              continue;
+            }
+            size_t Keyword = Hash + 1;
+            while (Keyword < T.size() &&
+                   (T[Keyword] == ' ' || T[Keyword] == '\t'))
+              ++Keyword;
+            if (T.compare(Keyword, 6, "import") == 0) {
+              size_t After = Keyword + 6;
+              if (After == T.size() ||
+                  !(std::isalnum((unsigned char) T[After]) || T[After] == '_'))
+                return Hash;
+            }
+            ++Hash;
+          }
+          return std::string::npos;
+        };
         while (pos < Text.size()) {
-          size_t imp = Text.find("#import", pos);
+          size_t imp = FindImportDirective(Text, pos);
           if (imp == std::string::npos) {
             Spliced.append(Text, pos, std::string::npos);
             break;
@@ -599,6 +981,11 @@ public:
             if (IE->Children.empty()) {
               if (const ImportEntry *Original = FindImport(IE->FID, Imports))
                 IE = Original;
+            }
+            // #import is idempotent: later occurrences splice nothing.
+            if (!SplicedFIDs.insert(IE->FID).second) {
+              pos = (lineEnd < Text.size()) ? lineEnd + 1 : Text.size();
+              continue;
             }
             StringRef raw = SM->getBufferData(IE->FID);
             // Check for #pragma pack
@@ -671,6 +1058,106 @@ public:
       Result = SpliceImports(Result, Imports);
     }
     // @mulle-objc@ inline header rewriting <
+    // @mulle-objc@ fast enumeration ABI >
+    // Use a compiler-private state type. The public NSFastEnumerationState is
+    // owned by Foundation headers; emitting a fallback typedef would collide
+    // with any existing definition.
+    if (Result.find("mulle_objc_enumeration_mutation") != std::string::npos) {
+      std::string Block =
+        "#include <mulle-objc-runtime/mulle-objc-fastenumeration.h>\n"
+        "#include <stdint.h>\n"
+        "struct __objcFastEnumerationState\n"
+        "{\n"
+        "   uintptr_t   state;\n"
+        "   void       **itemsPtr;\n"
+        "   uintptr_t  *mutationsPtr;\n"
+        "   uintptr_t   extra[ 5];\n"
+        "};\n";
+      Result.insert(MulleObjCInsertAfterLastInclude(Result), Block);
+    }
+    // @mulle-objc@ fast enumeration ABI <
+    // @mulle-objc@ autoreleasepool rewrite >
+    // Match CodeGen: declare the runtime entry point before its first use.
+    // Do not duplicate pool structures or the static inline body. If a
+    // spliced header already declares it, mirror that declaration's linkage
+    // and types; duplicate function declarations are harmless.
+    if (NeedsAutoreleasePool) {
+      FunctionDecl *PushDecl = nullptr;
+      if (Context) {
+        DeclarationName Name(
+            &Context->Idents.get("_MulleAutoreleasePoolPush"));
+        for (Decl *D : Context->getTranslationUnitDecl()->lookup(Name))
+          if (auto *FD = dyn_cast<FunctionDecl>(D)) {
+            PushDecl = FD;
+            break;
+          }
+      }
+
+      std::string Prefix;
+      std::string Proto;
+      if (PushDecl) {
+        if (auto *OPT = PushDecl->getReturnType()->getAs<ObjCObjectPointerType>())
+          if (auto *ID = OPT->getInterfaceDecl()) {
+            std::string Class = ID->getNameAsString();
+            Prefix += "#ifndef OBJC_CLASS_" + Class + "_DEFINED\n"
+                      "#define OBJC_CLASS_" + Class + "_DEFINED\n"
+                      "typedef struct OBJC_CLASS_" + Class + " OBJC_CLASS_" +
+                      Class + ";\n"
+                      "#endif\n";
+          }
+        Proto = PushDecl->isStatic() ? "static " : "extern ";
+        Proto += PrintType(PushDecl->getReturnType())
+               + " _MulleAutoreleasePoolPush(";
+        bool First = true;
+        for (const ParmVarDecl *P : PushDecl->parameters()) {
+          if (!First)
+            Proto += ", ";
+          Proto += PrintType(P->getType());
+          First = false;
+        }
+        if (PushDecl->isVariadic()) {
+          if (!First)
+            Proto += ", ";
+          Proto += "...";
+        }
+        Proto += ");\n";
+      } else
+        Proto = "extern void *_MulleAutoreleasePoolPush( mulle_objc_universeid_t);\n";
+
+      size_t InsertAt = 0;
+      size_t RT = Result.find("mulle-objc-runtime.h");
+      if (RT != std::string::npos) {
+        size_t LineEnd = Result.find('\n', RT);
+        InsertAt = (LineEnd == std::string::npos) ? Result.size() : LineEnd + 1;
+      } else
+        InsertAt = MulleObjCInsertAfterLastInclude(Result);
+      Result.insert(InsertAt, Prefix + Proto);
+    }
+    // @mulle-objc@ autoreleasepool rewrite <
+    // @mulle-objc@ class/mixin type declarations before use >
+    // Type references are rewritten to OBJC_CLASS_<name>, but a @mixin
+    // definition is represented as an ObjCProtocolDecl and emits no C. Spliced
+    // headers can also use a class before its interface/implementation appears.
+    // Forward-declare every referenced class-like type before any content.
+    if (!NeededClassTypes.empty() || NeedsSynchronized) {
+      std::string Prelude;
+      for (const std::string &Name : NeededClassTypes) {
+        Prelude += "#ifndef OBJC_CLASS_" + Name + "_DEFINED\n"
+                   "#define OBJC_CLASS_" + Name + "_DEFINED\n"
+                   "typedef struct OBJC_CLASS_" + Name + " OBJC_CLASS_" +
+                   Name + ";\n"
+                   "#endif\n";
+      }
+      if (NeedsSynchronized)
+        Prelude += "extern int mulle_objc_sync_enter( void *);\n"
+                   "extern int mulle_objc_sync_exit( void *);\n";
+      Result.insert(0, Prelude);
+    }
+    // @mulle-objc@ class/mixin type declarations before use <
+    // @mulle-objc@ emit-c selective macro expansion pragmas >
+    MulleStripMacroPragmas(Result);
+    // @mulle-objc@ emit-c selective macro expansion pragmas <
+    RewriteMulleObjCDefs(Result);
 
     *OutFile << Result;
 
@@ -736,7 +1223,36 @@ public:
         << "      .foundation = 0,\n"
         << "      .user      = 0,\n"
         << "      .bits      = 0\n"
-        << "#ifdef __MULLE_OBJC_NO_TPS__\n"
+        << "                   | 0x40 /* _mulle_objc_loadinfo_propertylist_sorted */\n";
+    if (LangOpts.ObjCAllocsAutoreleasedObjects)
+      LOS << "                   | _mulle_objc_loadinfo_aaomode\n";
+    if (LangOpts.ObjCUTF8Strings)
+      LOS << "                   | _mulle_objc_loadinfo_utf8_strings\n";
+    {
+      unsigned forceLevel = LangOpts.ObjCInlineMethodCalls;
+      if (forceLevel) {
+        unsigned level = forceLevel < 1 ? 0 : forceLevel > 5 ? 4
+                                                             : forceLevel - 1;
+        static const char *levels[] = { "none", "minimal", "partial",
+                                        "default", "full" };
+        if (level)
+          LOS << "                   | _mulle_objc_loadinfo_inlinelevel_"
+              << levels[level] << "\n";
+      } else {
+        LOS << "#if __MULLE_OBJC_INLINE_METHOD_CALLS__ <= 1\n"
+            << "                   | _mulle_objc_loadinfo_inlinelevel_none\n"
+            << "#elif __MULLE_OBJC_INLINE_METHOD_CALLS__ == 2\n"
+            << "                   | _mulle_objc_loadinfo_inlinelevel_minimal\n"
+            << "#elif __MULLE_OBJC_INLINE_METHOD_CALLS__ == 3\n"
+            << "                   | _mulle_objc_loadinfo_inlinelevel_partial\n"
+            << "#elif __MULLE_OBJC_INLINE_METHOD_CALLS__ == 4\n"
+            << "                   | _mulle_objc_loadinfo_inlinelevel_default\n"
+            << "#else\n"
+            << "                   | _mulle_objc_loadinfo_inlinelevel_full\n"
+            << "#endif\n";
+      }
+    }
+    LOS << "#ifdef __MULLE_OBJC_NO_TPS__\n"
         << "                   | _mulle_objc_loadinfo_notaggedptrs\n"
         << "#endif\n"
         << "#ifdef __MULLE_OBJC_NO_FCS__\n"
@@ -793,6 +1309,7 @@ public:
 
 private:
   void HandleTopLevelSingleDecl(Decl *D);
+  void RewriteTypeLoc(TypeLoc TL);
   void RewriteStmt(Stmt *S);
   void RewriteDeclStmt(DeclStmt *S);
   void RewriteTryStmt(ObjCAtTryStmt *S);
@@ -801,9 +1318,26 @@ private:
   void RewriteAutoreleasePoolStmt(ObjCAutoreleasePoolStmt *S);
   // @mulle-objc@ autoreleasepool rewrite <
   void RewriteForCollectionStmt(ObjCForCollectionStmt *S);
-
-  // ObjC declaration handlers
+  // @mulle-objc@ emit-c: @synchronized and literal expressions >
+  void RewriteSynchronizedStmt(ObjCAtSynchronizedStmt *S);
+  void RewriteBoxedExpr(ObjCBoxedExpr *E);
+  void RewriteObjCArrayLiteral(ObjCArrayLiteral *E);
+  void RewriteObjCDictionaryLiteral(ObjCDictionaryLiteral *E);
+  std::string EmitClassMessageCall(ObjCMethodDecl *M, QualType ResultTy,
+                                   const std::vector<std::string> &ArgTexts,
+                                   const std::vector<QualType> &ArgTypes,
+                                   const std::string &Prelude);
+  // @mulle-objc@ emit-c: @synchronized and literal expressions <
   void RewriteInterfaceDecl(ObjCInterfaceDecl *D);
+  // @mulle-objc@ emit-c: class names used as C types >
+  void AppendInterfaceCExtras(ObjCInterfaceDecl *D, std::string &Out);
+  void RewriteClassNameTokens(std::string &Text);
+  void EmitImplementationCPrototypes(Decl *D, SourceRange IR);
+  // @mulle-objc@ dependency directive >
+  void EmitDependencyStub(ObjCImplDecl *D, SourceLocation InsertAt);
+  void EraseDependencyDirectives(ObjCImplDecl *D);
+  // @mulle-objc@ dependency directive <
+  // @mulle-objc@ emit-c: class names used as C types <
   void RewriteForwardClassDecl(ObjCInterfaceDecl *D);
   void RewriteImplementationDecl(ObjCImplementationDecl *D);
   void RewriteMethodDecl(ObjCMethodDecl *M, const ObjCContainerDecl *CD);
@@ -815,6 +1349,9 @@ private:
   std::string MethodCName(const ObjCMethodDecl *M, const ObjCContainerDecl *CD);
   uint32_t    MethodBits(const ObjCMethodDecl *M);
   std::string PrintType(QualType T);
+  // @mulle-objc@ emit-c: function pointer declarators >
+  std::string PrintTypeDecl(QualType T, const std::string &Name);
+  // @mulle-objc@ emit-c: function pointer declarators <
   std::string ObjCEncodeType(QualType T);
   // @mulle-objc@ class interface: class ivar access >
   uint64_t    ClassIvarOffset(const ObjCInterfaceDecl *ClassInterface,
@@ -825,22 +1362,81 @@ private:
   void RewriteReturnStmt(ReturnStmt *S);
   void RewriteMessageExpr(ObjCMessageExpr *E);
   std::string EmitLoadClassList();
+  // @mulle-objc@ emit-c: protocol list order >
+  std::string EmitProtocolList(const ObjCProtocolList &Protos);
+  // @mulle-objc@ emit-c: protocol list order <
+  // @mulle-objc@ emit-c: property list order >
+  std::string EmitPropertyList(
+      const SmallVectorImpl<ObjCPropertyDecl *> &Props,
+      const Decl *Container);
+  // @mulle-objc@ emit-c: property list order <
   std::string EmitLoadMixinList();
   std::string EmitLoadCategoryList();
   std::string EmitHashNameList();
   void RewriteStringLiteral(ObjCStringLiteral *E);
   void RewriteSelectorExpr(ObjCSelectorExpr *E);
+  // @mulle-objc@ emit-c: @protocol() expression >
+  void RewriteProtocolExpr(ObjCProtocolExpr *E);
+  // @mulle-objc@ emit-c: @protocol() expression <
   void RewriteSignatureExpr(ObjCSignatureExpr *E); // @mulle-objc@
   // @mulle-objc@ @invocation >
   void RewriteInvocationExpr(ObjCInvocationExpr *E);
   // @mulle-objc@ @invocation <
 
   // Helper: replace source range with text
-  void ReplaceText(SourceRange R, StringRef Text) {
-    Rewrite.ReplaceText(R.getBegin(),
-                        Rewrite.getRangeSize(R),
-                        Text);
+  void ReplaceText(SourceRange R, StringRef Text, bool AllowMacroBody = false) {
+    SourceLocation Begin = R.getBegin();
+    SourceLocation End   = R.getEnd();
+    // An expression inside a macro argument has an expansion range that may
+    // collapse to the macro call. Replace the spelling range instead, and
+    // handle the same spelling range only once when a macro reuses an arg.
+    bool BeginMacro = Begin.isValid() &&
+        (SM->isMacroArgExpansion(Begin) || SM->isMacroBodyExpansion(Begin));
+    bool EndMacro = End.isValid() &&
+        (SM->isMacroArgExpansion(End) || SM->isMacroBodyExpansion(End));
+    if (BeginMacro || EndMacro) {
+      // An expression inside a macro argument has an expansion range that may
+      // collapse to the macro call. Replace the spelling range instead, and
+      // handle the same spelling range only once when a macro reuses an arg.
+      // A macro body is shared, so rewriting its definition is safe as long as
+      // the whole range lies in that one body. Mixed argument/body ranges are
+      // not contiguous and are skipped.
+      bool BeginArg  = Begin.isValid() && SM->isMacroArgExpansion(Begin);
+      bool BeginBody = Begin.isValid() && SM->isMacroBodyExpansion(Begin);
+      bool EndArg    = End.isValid() && SM->isMacroArgExpansion(End);
+      bool EndBody   = End.isValid() && SM->isMacroBodyExpansion(End);
+      if (BeginBody || EndBody) {
+        if (!AllowMacroBody)
+          return;
+        if (!BeginBody || !EndBody)
+          return;
+        if (SM->getExpansionLoc(Begin) != SM->getExpansionLoc(End))
+          return;
+      } else if (BeginArg || EndArg) {
+        if (!BeginArg || !EndArg)
+          return;
+      }
+      SourceLocation SpellBegin = SM->getSpellingLoc(Begin);
+      SourceLocation SpellEnd   = SM->getSpellingLoc(End);
+      if (!SpellBegin.isValid() || !SpellEnd.isValid() ||
+          SpellBegin > SpellEnd ||
+          !SM->isWrittenInSameFile(SpellBegin, SpellEnd))
+        return;
+      auto Key = std::make_pair(SpellBegin.getRawEncoding(),
+                                SpellEnd.getRawEncoding());
+      if (!RewrittenMacroRanges.insert(Key).second)
+        return;
+      Begin = SpellBegin;
+      End   = SpellEnd;
+      R     = SourceRange(Begin, End);
+    }
+    Rewrite.ReplaceText(Begin, Rewrite.getRangeSize(R), Text);
   }
+
+  // @mulle-objc@ emit-c: subclass-to-superclass pointer conversion >
+  bool NeedsClassCast(QualType From, QualType To) const;
+  void InsertClassCast(Expr *E, QualType To);
+  // @mulle-objc@ emit-c: subclass-to-superclass pointer conversion <
 
   // Helper: insert TODO comment in place of an ObjC node
   void TodoComment(SourceRange R, StringRef NodeKind) {
@@ -896,20 +1492,29 @@ void RewriteMulleObjC::HandleTopLevelSingleDecl(Decl *D) {
   case Decl::Function:
     if (auto *FD = cast<FunctionDecl>(D)) {
       // @mulle-objc@ use OBJC_CLASS_ prefix for class typedef >
-      // Rewrite ObjC pointer types in C function parameter declarations
-      for (auto *P : FD->parameters()) {
-        QualType T = P->getType().getUnqualifiedType();
-        if (!T->isObjCObjectPointerType() && !T->isObjCIdType()) continue;
-        SourceLocation Start   = P->getBeginLoc();
-        SourceLocation NameLoc = P->getLocation();
-        if (Start.isInvalid() || NameLoc.isInvalid()) continue;
-        unsigned Len = SM->getFileOffset(NameLoc) - SM->getFileOffset(Start);
-        if (Len == 0) continue;
-        Rewrite.ReplaceText(Start, Len, PrintType(T) + " ");
-      }
+      // Function type covers return type and parameters.
+      RewriteTypeLoc(FD->getFunctionTypeLoc());
       // @mulle-objc@ use OBJC_CLASS_ prefix for class typedef <
       if (FD->isThisDeclarationADefinition() && FD->getBody())
         RewriteStmt(FD->getBody());
+    }
+    break;
+  case Decl::Typedef:
+    if (auto *TD = cast<TypedefDecl>(D))
+      if (TypeSourceInfo *TSI = TD->getTypeSourceInfo())
+        RewriteTypeLoc(TSI->getTypeLoc());
+    break;
+  case Decl::TypeAlias:
+    if (auto *TAD = cast<TypeAliasDecl>(D))
+      if (TypeSourceInfo *TSI = TAD->getTypeSourceInfo())
+        RewriteTypeLoc(TSI->getTypeLoc());
+    break;
+  case Decl::Var:
+    if (auto *VD = cast<VarDecl>(D)) {
+      if (TypeSourceInfo *TSI = VD->getTypeSourceInfo())
+        RewriteTypeLoc(TSI->getTypeLoc());
+      if (VD->hasInit())
+        RewriteStmt(VD->getInit());
     }
     break;
   case Decl::ObjCCompatibleAlias: {
@@ -953,6 +1558,8 @@ void RewriteMulleObjC::HandleTopLevelSingleDecl(Decl *D) {
     auto *RD = cast<RecordDecl>(D);
     if (!RD->isThisDeclarationADefinition()) break;
     for (auto *Field : RD->fields()) {
+      if (TypeSourceInfo *TSI = Field->getTypeSourceInfo())
+        RewriteTypeLoc(TSI->getTypeLoc());
       if (!isa<ObjCAtDefsFieldDecl>(Field)) continue;
       // Find @defs( in the source buffer near the record's opening brace
       SourceLocation LBrace = RD->getBraceRange().getBegin();
@@ -999,6 +1606,10 @@ void RewriteMulleObjC::RewriteStmt(Stmt *S) {
     RewriteStringLiteral(E);
   else if (auto *E = dyn_cast<ObjCSelectorExpr>(S))
     RewriteSelectorExpr(E);
+  // @mulle-objc@ emit-c: @protocol() expression >
+  else if (auto *E = dyn_cast<ObjCProtocolExpr>(S))
+    RewriteProtocolExpr(E);
+  // @mulle-objc@ emit-c: @protocol() expression <
   // @mulle-objc@ @signature >
   else if (auto *E = dyn_cast<ObjCSignatureExpr>(S))
     RewriteSignatureExpr(E);
@@ -1020,22 +1631,47 @@ void RewriteMulleObjC::RewriteStmt(Stmt *S) {
   // @mulle-objc@ autoreleasepool rewrite <
   else if (auto *DS = dyn_cast<DeclStmt>(S))
     RewriteDeclStmt(DS);
+  else if (auto *CE = dyn_cast<CallExpr>(S)) {
+    // @mulle-objc@ emit-c: subclass-to-superclass pointer conversion >
+    for (unsigned i = 0; i < CE->getNumArgs(); ++i) {
+      Expr *Arg = CE->getArg(i);
+      QualType ParamTy;
+      if (auto *FD = CE->getDirectCallee())
+        if (i < FD->getNumParams())
+          ParamTy = FD->getParamDecl(i)->getType();
+      if (!ParamTy.isNull())
+        InsertClassCast(Arg, ParamTy);
+    }
+    // @mulle-objc@ emit-c: subclass-to-superclass pointer conversion <
+  }
+  else if (auto *BO = dyn_cast<BinaryOperator>(S)) {
+    // @mulle-objc@ emit-c: subclass-to-superclass pointer conversion >
+    if (BO->isAssignmentOp())
+      InsertClassCast(BO->getRHS(), BO->getLHS()->getType());
+    // @mulle-objc@ emit-c: subclass-to-superclass pointer conversion <
+  }
   else if (auto *CE = dyn_cast<CStyleCastExpr>(S)) {
     QualType T = CE->getType();
     std::string CastStr;
+    // Preserve the cast target type: a cast to an ObjC object pointer may be
+    // dereferenced later (e.g. ((Foo *) x)->ivar), so void * is not enough.
     if (T->isObjCObjectPointerType() || T->isObjCIdType())
-      CastStr = "(void *)";
+      CastStr = "(" + PrintType(T) + ")";
     else if (auto *PT = T->getAs<PointerType>()) {
       QualType Pointee = PT->getPointeeType();
       if (Pointee->isObjCObjectPointerType() || Pointee->isObjCIdType())
-        CastStr = "(void **)";
+        CastStr = "(" + PrintType(T) + ")";
     }
+    // @mulle-objc@ emit-c: nested ObjC types in function pointers >
+    if (CastStr.empty() && MulleObjCTypeNeedsRewrite(T))
+      CastStr = "(" + PrintType(T) + ")";
+    // @mulle-objc@ emit-c: nested ObjC types in function pointers <
     if (!CastStr.empty()) {
       SourceRange TR = CE->getLParenLoc().isValid()
           ? SourceRange(CE->getLParenLoc(), CE->getRParenLoc())
           : SourceRange();
       if (TR.isValid())
-        Rewrite.ReplaceText(TR.getBegin(), Rewrite.getRangeSize(TR), CastStr);
+        ReplaceText(TR, CastStr);
     }
   }
   else if (auto *TS = dyn_cast<ObjCAtTryStmt>(S))
@@ -1044,6 +1680,22 @@ void RewriteMulleObjC::RewriteStmt(Stmt *S) {
     RewriteThrowStmt(TS);
   else if (auto *FE = dyn_cast<ObjCForCollectionStmt>(S))
     RewriteForCollectionStmt(FE);
+  // @mulle-objc@ emit-c: @synchronized and literal expressions >
+  else if (auto *AV = dyn_cast<ObjCAvailabilityCheckExpr>(S)) {
+    // MulleObjC targets have no Apple platform deployment target. The native
+    // codegen folds @available(...) to true for this target as well.
+    HasObjCContent = true;
+    ReplaceText(AV->getSourceRange(), "1");
+  }
+  else if (auto *SS = dyn_cast<ObjCAtSynchronizedStmt>(S))
+    RewriteSynchronizedStmt(SS);
+  else if (auto *BE = dyn_cast<ObjCBoxedExpr>(S))
+    RewriteBoxedExpr(BE);
+  else if (auto *AL = dyn_cast<ObjCArrayLiteral>(S))
+    RewriteObjCArrayLiteral(AL);
+  else if (auto *DL = dyn_cast<ObjCDictionaryLiteral>(S))
+    RewriteObjCDictionaryLiteral(DL);
+  // @mulle-objc@ emit-c: @synchronized and literal expressions <
   else if (auto *IV = dyn_cast<ObjCIvarRefExpr>(S)) {
     // @mulle-objc@ class interface: class ivar access >
     if (InMethod && CurrentMethod && CurrentMethod->isClassMethod()) {
@@ -1059,26 +1711,34 @@ void RewriteMulleObjC::RewriteStmt(Stmt *S) {
         std::string R = "(*( " + TypeName +
             " *) ((char *) self + MULLE_OBJC_CLASSPAIR_IVAR_BASE + " +
             std::to_string(Offset) + "))";
-        Rewrite.ReplaceText(IV->getSourceRange().getBegin(),
-            Rewrite.getRangeSize(IV->getSourceRange()), R);
+        ReplaceText(IV->getSourceRange(), R);
         return;
       }
     }
     // @mulle-objc@ class interface: class ivar access <
+    // Explicit bases (pool->_storage, self->_storage) are already valid C.
+    if (!IV->isFreeIvar())
+      return;
     // bare ivar access -> self->ivar
     std::string R = "self->" + IV->getDecl()->getNameAsString();
-    Rewrite.ReplaceText(IV->getSourceRange().getBegin(),
-        Rewrite.getRangeSize(IV->getSourceRange()), R);
+    ReplaceText(IV->getSourceRange(), R);
   }
 }
 // ObjC declaration implementations
 // ---------------------------------------------------------------------------
 
 void RewriteMulleObjC::RewriteForwardClassDecl(ObjCInterfaceDecl *D) {
+  KnownClasses.insert(D->getNameAsString());
+  NeededClassTypes.insert(D->getNameAsString());
   // @mulle-objc@ use OBJC_CLASS_ prefix for class typedef >
   // @class Foo;  or  @mixin Foo;  ->  typedef struct { } OBJC_CLASS_Foo;
   std::string Name = D->getNameAsString();
-  std::string S = "typedef struct { } OBJC_CLASS_" + Name + ";";
+  std::string Guard = "OBJC_CLASS_" + Name + "_DEFINED";
+  std::string S = "#ifndef " + Guard + "\n"
+                  "#define " + Guard + "\n"
+                  "struct OBJC_CLASS_" + Name + ";\n"
+                  "typedef struct OBJC_CLASS_" + Name + " OBJC_CLASS_" + Name + ";\n"
+                  "#endif";
   SourceLocation End = Lexer::findLocationAfterToken(
       D->getEndLoc(), tok::semi, *SM, LangOpts, false);
   SourceLocation Begin = D->getBeginLoc();
@@ -1088,6 +1748,281 @@ void RewriteMulleObjC::RewriteForwardClassDecl(ObjCInterfaceDecl *D) {
   ReplaceText(R, S);
   // @mulle-objc@ use OBJC_CLASS_ prefix for class typedef <
 }
+
+// @mulle-objc@ emit-c: class names used as C types >
+// C declarations are legal inside an @interface. They are represented as
+// top-level declarations but their source range is inside the interface, which
+// the interface emitter replaces wholesale. Carry them over into the emitted
+// struct block so prototypes and forward declarations keep their order.
+void RewriteMulleObjC::RewriteClassNameTokens(std::string &Text) {
+  size_t Pos = 0;
+  while (Pos < Text.size()) {
+    if (!(std::isalpha((unsigned char) Text[Pos]) || Text[Pos] == '_')) {
+      ++Pos;
+      continue;
+    }
+    size_t Start = Pos++;
+    while (Pos < Text.size() &&
+           (std::isalnum((unsigned char) Text[Pos]) || Text[Pos] == '_'))
+      ++Pos;
+    std::string Name = Text.substr(Start, Pos - Start);
+    if (!KnownClasses.count(Name))
+      continue;
+    size_t Look = Pos;
+    while (Look < Text.size() &&
+           (Text[Look] == ' ' || Text[Look] == '\t' || Text[Look] == '\n' ||
+            Text[Look] == '\r'))
+      ++Look;
+    if (Look >= Text.size() || Text[Look] != '*')
+      continue;
+    Text.replace(Start, Name.size(), "OBJC_CLASS_" + Name);
+    Pos = Start + 11 + Name.size();
+  }
+}
+
+void RewriteMulleObjC::AppendInterfaceCExtras(ObjCInterfaceDecl *D,
+                                              std::string &Out) {
+  SourceRange IR(D->getAtStartLoc(), D->getAtEndRange().getEnd());
+  if (!IR.isValid())
+    return;
+
+  std::vector<std::pair<unsigned, std::string>> Extras;
+  for (Decl *Sub : Context->getTranslationUnitDecl()->decls()) {
+    if (!Sub || Sub == D || Sub->isImplicit())
+      continue;
+    if (isa<ObjCInterfaceDecl>(Sub) || isa<ObjCImplementationDecl>(Sub) ||
+        isa<ObjCCategoryDecl>(Sub) || isa<ObjCCategoryImplDecl>(Sub) ||
+        isa<ObjCProtocolDecl>(Sub) || isa<ObjCMethodDecl>(Sub) ||
+        isa<ObjCPropertyDecl>(Sub) || isa<ObjCIvarDecl>(Sub))
+      continue;
+    if (!(isa<FunctionDecl>(Sub) || isa<VarDecl>(Sub) ||
+          isa<TypedefDecl>(Sub) || isa<TypeAliasDecl>(Sub) ||
+          isa<RecordDecl>(Sub) || isa<EnumDecl>(Sub)))
+      continue;
+    if (auto *RD = dyn_cast<RecordDecl>(Sub))
+      if (!RD->isThisDeclarationADefinition())
+        continue;
+    if (auto *ED = dyn_cast<EnumDecl>(Sub))
+      if (!ED->isThisDeclarationADefinition())
+        continue;
+
+    SourceLocation Begin = SM->getExpansionLoc(Sub->getBeginLoc());
+    SourceLocation End   = SM->getExpansionLoc(Sub->getEndLoc());
+    if (!Begin.isValid() || !End.isValid() ||
+        !SM->isWrittenInSameFile(Begin, IR.getBegin()) ||
+        Begin < IR.getBegin() || End > IR.getEnd())
+      continue;
+
+    // Use the source spelling. The interface replacement below owns this
+    // region, so source edits inside it would be discarded or fight with the
+    // replacement. The class-token pass handles the C type spellings here.
+    std::string Text;
+    if (End.isValid() && SM->isWrittenInSameFile(Begin, End)) {
+      const char *StartPtr = SM->getCharacterData(Begin);
+      SourceLocation TokenEnd =
+          Lexer::getLocForEndOfToken(End, 0, *SM, LangOpts);
+      const char *EndPtr = TokenEnd.isValid()
+                               ? SM->getCharacterData(TokenEnd)
+                               : nullptr;
+      if (!EndPtr)
+        EndPtr = SM->getCharacterData(End) + 1;
+      if (StartPtr && EndPtr && EndPtr >= StartPtr)
+        Text.assign(StartPtr, EndPtr + 1);
+    }
+    if (Text.empty())
+      continue;
+    if ((isa<FunctionDecl>(Sub) || isa<VarDecl>(Sub) ||
+         isa<TypedefDecl>(Sub) || isa<TypeAliasDecl>(Sub)) &&
+        !Text.empty() && Text.back() != ';' && Text.back() != '}') {
+      while (!Text.empty() && (Text.back() == ' ' || Text.back() == '\t' ||
+                               Text.back() == '\n' || Text.back() == '\r'))
+        Text.pop_back();
+      Text += ';';
+    }
+    RewriteClassNameTokens(Text);
+    Extras.push_back({SM->getFileOffset(Begin), Text});
+  }
+
+  std::sort(Extras.begin(), Extras.end(),
+            [](const auto &A, const auto &B) { return A.first < B.first; });
+  for (auto &E : Extras)
+    Out += "\n" + E.second + "\n";
+}
+// @mulle-objc@ emit-c: class names used as C types <
+
+// @mulle-objc@ emit-c: C declarations in ObjC containers >
+// C functions may be defined between @implementation headers and methods and
+// used by methods that appear before the definition. C has no whole-file
+// resolution, so make the definitions visible up front.
+void RewriteMulleObjC::EmitImplementationCPrototypes(Decl *D, SourceRange IR) {
+  if (!IR.isValid())
+    return;
+
+  SourceLocation InsertAt;
+  if (auto *ID = dyn_cast<ObjCImplementationDecl>(D))
+    for (auto *M : ID->methods())
+      if (M->hasBody()) { InsertAt = M->getBeginLoc(); break; }
+  if (InsertAt.isInvalid())
+    if (auto *CD = dyn_cast<ObjCCategoryImplDecl>(D))
+      for (auto *M : CD->methods())
+        if (M->hasBody()) { InsertAt = M->getBeginLoc(); break; }
+  if (InsertAt.isInvalid())
+    return;
+
+  std::string Protos;
+  for (Decl *Sub : Context->getTranslationUnitDecl()->decls()) {
+    auto *FD = dyn_cast<FunctionDecl>(Sub);
+    if (!FD || FD->isImplicit() || !FD->doesThisDeclarationHaveABody())
+      continue;
+    SourceLocation Begin = SM->getExpansionLoc(FD->getBeginLoc());
+    SourceLocation End   = SM->getExpansionLoc(FD->getEndLoc());
+    if (!Begin.isValid() || !End.isValid() ||
+        !SM->isWrittenInSameFile(Begin, IR.getBegin()) ||
+        Begin < IR.getBegin() || End > IR.getEnd())
+      continue;
+
+    // Only needed when a use appears before the definition. Emitting every
+    // prototype up front can make later struct tags prototype-scoped.
+    SourceLocation DefBegin = SM->getExpansionLoc(FD->getBeginLoc());
+    if (!DefBegin.isValid() || !SM->isWrittenInSameFile(IR.getBegin(), DefBegin))
+      continue;
+    unsigned BeginOff = SM->getFileOffset(IR.getBegin());
+    unsigned DefOff   = SM->getFileOffset(DefBegin);
+    if (DefOff <= BeginOff)
+      continue;
+    StringRef Prefix(SM->getCharacterData(IR.getBegin()), DefOff - BeginOff);
+    std::string FName = FD->getNameAsString();
+    bool UsedBefore = false;
+    size_t Search = 0;
+    while ((Search = Prefix.find(FName, Search)) != StringRef::npos) {
+      bool LeftOk = Search == 0 || !(std::isalnum((unsigned char)
+                          Prefix[Search - 1]) || Prefix[Search - 1] == '_');
+      size_t After = Search + FName.size();
+      bool RightOk = After >= Prefix.size() ||
+                     !(std::isalnum((unsigned char) Prefix[After]) ||
+                       Prefix[After] == '_');
+      if (LeftOk && RightOk) { UsedBefore = true; break; }
+      Search = After;
+    }
+    if (!UsedBefore)
+      continue;
+
+    if (FD->getStorageClass() == SC_Static)
+      Protos += "static ";
+    if (FD->isInlineSpecified())
+      Protos += "inline ";
+    Protos += PrintType(FD->getReturnType()) + " " +
+              FD->getNameAsString() + "(";
+    if (FD->getNumParams() == 0 && !FD->isVariadic())
+      Protos += "void";
+    for (unsigned i = 0; i < FD->getNumParams(); ++i) {
+      if (i)
+        Protos += ", ";
+      Protos += PrintType(FD->getParamDecl(i)->getType());
+    }
+    if (FD->isVariadic()) {
+      if (FD->getNumParams())
+        Protos += ", ";
+      Protos += "...";
+    }
+    Protos += ");\n";
+  }
+  if (Protos.empty())
+    return;
+  Rewrite.InsertTextBefore(InsertAt, Protos + "\n");
+}
+// @mulle-objc@ emit-c: C declarations in ObjC containers <
+
+// @mulle-objc@ dependency directive >
+void RewriteMulleObjC::EmitDependencyStub(ObjCImplDecl *D,
+                                          SourceLocation InsertAt) {
+  if (!D || InsertAt.isInvalid())
+    return;
+
+  bool HasSynthesizedDependencies = false;
+  for (auto *M : D->methods())
+    if (M->isSynthesizedDependencies()) {
+      HasSynthesizedDependencies = true;
+      break;
+    }
+  if (!HasSynthesizedDependencies)
+    return;
+
+  // Emit static dependency array and C stub before the implementation.
+  std::string ClassName = D->getClassInterface()->getNameAsString();
+  std::string SelfTypeName = "OBJC_CLASS_" + ClassName;
+  std::string ArrName = ClassName + "_dependencies";
+  std::string FnName  = ClassName + "_cm_dependencies";
+  std::string ObjCName = "+[" + ClassName + " dependencies]";
+
+  std::string Buf;
+  llvm::raw_string_ostream OS(Buf);
+  OS << "static struct _mulle_objc_dependency " << ArrName
+     << "[] __attribute__((used)) =\n{\n";
+  for (auto *DD : D->dependency_impls()) {
+    std::string cid = DD->getClassName()->getName().str();
+    uint32_t classHash = MulleObjCUniqueIdHashForString(cid);
+    OS << "   { (mulle_objc_classid_t) 0x";
+    OS.write_hex(classHash);
+    OS << "U, ";
+    if (IdentifierInfo *CatII = DD->getCategoryName()) {
+      uint32_t catHash = MulleObjCUniqueIdHashForString(
+          CatII->getName().str());
+      OS << "(mulle_objc_categoryid_t) 0x";
+      OS.write_hex(catHash);
+      OS << "U";
+    } else {
+      OS << "MULLE_OBJC_NO_CATEGORYID";
+    }
+    OS << " },\n";
+  }
+  OS << "   { MULLE_OBJC_NO_CLASSID, MULLE_OBJC_NO_CATEGORYID }\n};\n";
+  OS << "static void *\n" << FnName
+     << "(" << SelfTypeName << " *self, mulle_objc_methodid_t _cmd, void *_param)"
+     << (LangOpts.ObjCNoAsmNames ? "" : " __asm__(\"\\\"" + ObjCName + "\\\"\")")
+     << ";\n"
+     << "static void *\n" << FnName
+     << "(" << SelfTypeName << " *self, mulle_objc_methodid_t _cmd, void *_param)\n"
+     << "{\n   return " << ArrName << ";\n}\n";
+  Rewrite.InsertTextBefore(InsertAt, Buf);
+}
+
+void RewriteMulleObjC::EraseDependencyDirectives(ObjCImplDecl *D) {
+  if (!D)
+    return;
+
+  unsigned ImplStartOff = SM->getFileOffset(D->getAtStartLoc());
+  unsigned ImplEndOff   = SM->getFileOffset(D->getEndLoc());
+  for (auto *DD : D->dependency_impls()) {
+    SourceLocation AtLoc = DD->getAtLoc();
+    if (AtLoc.isInvalid())
+      continue;
+
+    // A directive produced by a macro (e.g. MULLE_OBJC_DEPENDS_ON_LIBRARY)
+    // points into the macro body. Erase the invocation instead, so the
+    // directive does not survive as a macro call in the emitted C.
+    SourceLocation Loc = DD->getLocation();
+    SourceLocation ExpLoc = SM->getExpansionLoc(Loc);
+    bool IsMacro = ExpLoc.isValid() && ExpLoc != Loc;
+    SourceLocation EraseLoc = IsMacro ? ExpLoc : AtLoc;
+    unsigned EraseOff = SM->getFileOffset(EraseLoc);
+    // Skip TU-level copies (their location is outside this implementation).
+    if (EraseOff < ImplStartOff || EraseOff > ImplEndOff)
+      continue;
+
+    // Scan raw buffer from the directive/invocation forward to find ';'.
+    const char *Start = SM->getCharacterData(EraseLoc);
+    const char *p = Start;
+    while (*p && *p != ';' && *p != '\n' && *p != '\r')
+      ++p;
+    if (*p == ';')
+      ++p;
+    unsigned Len = (Start <= p) ? (unsigned)(p - Start) : 0;
+    if (Len > 0)
+      Rewrite.ReplaceText(EraseLoc, Len, "");
+  }
+}
+// @mulle-objc@ dependency directive <
 
 void RewriteMulleObjC::RewriteInterfaceDecl(ObjCInterfaceDecl *D) {
   std::string Name = D->getNameAsString();
@@ -1118,7 +2053,7 @@ void RewriteMulleObjC::RewriteInterfaceDecl(ObjCInterfaceDecl *D) {
         suffix = "[]";
       OwnIvars += base + " " + ivarName + suffix;
     } else {
-      OwnIvars += PrintType(T) + " " + ivarName;
+      OwnIvars += PrintTypeDecl(T, ivarName);
     }
     if (IV->isBitField()) {
       unsigned width = IV->getBitWidthValue();
@@ -1144,10 +2079,15 @@ void RewriteMulleObjC::RewriteInterfaceDecl(ObjCInterfaceDecl *D) {
   std::string S;
   llvm::raw_string_ostream OS(S);
   // @mulle-objc@ use OBJC_CLASS_ prefix for class typedef >
+  std::string TypeGuard = "OBJC_CLASS_" + Name + "_DEFINED";
   OS << "#ifndef " << Guard << "\n"
      << "#define " << Guard << " " << MacroVal << "\n"
      << "#endif\n"
-     << "typedef struct { " << Guard << " } OBJC_CLASS_" << Name << ";";
+     << "#ifndef " << TypeGuard << "\n"
+     << "#define " << TypeGuard << "\n"
+     << "typedef struct OBJC_CLASS_" << Name << " OBJC_CLASS_" << Name << ";\n"
+     << "#endif\n"
+     << "struct OBJC_CLASS_" << Name << " { " << Guard << " };";
   // @mulle-objc@ use OBJC_CLASS_ prefix for class typedef <
 
   SourceLocation EndLoc = Lexer::getLocForEndOfToken(
@@ -1179,10 +2119,29 @@ void RewriteMulleObjC::RewriteInterfaceDecl(ObjCInterfaceDecl *D) {
     }
   }
   // @mulle-objc@ strip objc_root_class attribute <
+  KnownClasses.insert(Name);
+  NeededClassTypes.insert(Name);
+  AppendInterfaceCExtras(D, S);
   SourceRange R(StartLoc, EndLoc.getLocWithOffset(-1));
   ReplaceText(R, S);
   EmittedIvarStructs.insert(Name);
 }
+
+// @mulle-objc@ emit-c: erase @end >
+static SourceLocation MulleObjCFindAtEnd(SourceManager &SM,
+                                          SourceLocation Begin,
+                                          SourceLocation End) {
+  if (Begin.isInvalid() || End.isInvalid())
+    return SourceLocation();
+  const char *Start = SM.getCharacterData(Begin);
+  const char *At    = SM.getCharacterData(End);
+  while (At > Start && strncmp(At, "@end", 4) != 0)
+    --At;
+  if (strncmp(At, "@end", 4) != 0)
+    return SourceLocation();
+  return End.getLocWithOffset(At - SM.getCharacterData(End));
+}
+// @mulle-objc@ emit-c: erase @end <
 
 void RewriteMulleObjC::RewriteImplementationDecl(ObjCImplementationDecl *D) {
   CurrentClass = D->getClassInterface();
@@ -1193,7 +2152,11 @@ void RewriteMulleObjC::RewriteImplementationDecl(ObjCImplementationDecl *D) {
     std::string Name = CurrentClass->getNameAsString();
     // @mulle-objc@ use OBJC_CLASS_ prefix for class typedef >
     Rewrite.InsertTextBefore(D->getAtStartLoc(),
-        "typedef struct { } OBJC_CLASS_" + Name + ";\n");
+        "#ifndef OBJC_CLASS_" + Name + "_DEFINED\n"
+        "#define OBJC_CLASS_" + Name + "_DEFINED\n"
+        "typedef struct OBJC_CLASS_" + Name + " OBJC_CLASS_" + Name + ";\n"
+        "#endif\n"
+        "struct OBJC_CLASS_" + Name + " { };\n");
     // @mulle-objc@ use OBJC_CLASS_ prefix for class typedef <
     EmittedIvarStructs.insert(Name);
   }
@@ -1264,68 +2227,14 @@ void RewriteMulleObjC::RewriteImplementationDecl(ObjCImplementationDecl *D) {
       Rewrite.InsertTextBefore(D->getAtStartLoc(), Fn);
     // @mulle-objc@ dependency directive >
     } else if (M->isSynthesizedDependencies()) {
-      // Emit static dependency array and C stub before the @implementation.
-      std::string ClassName = D->getClassInterface()->getNameAsString();
-      std::string SelfTypeName = "OBJC_CLASS_" + ClassName;
-      std::string ArrName = ClassName + "_dependencies";
-      std::string FnName  = ClassName + "_cm_dependencies";
-      std::string ObjCName = "+[" + ClassName + " dependencies]";
-
-      std::string Buf;
-      llvm::raw_string_ostream OS(Buf);
-      OS << "static struct _mulle_objc_dependency " << ArrName
-         << "[] __attribute__((used)) =\n{\n";
-      for (auto *DD : D->dependency_impls()) {
-        std::string cid = DD->getClassName()->getName().str();
-        uint32_t classHash = MulleObjCUniqueIdHashForString(cid);
-        OS << "   { (mulle_objc_classid_t) 0x";
-        OS.write_hex(classHash);
-        OS << "U, ";
-        if (IdentifierInfo *CatII = DD->getCategoryName()) {
-          uint32_t catHash = MulleObjCUniqueIdHashForString(
-              CatII->getName().str());
-          OS << "(mulle_objc_categoryid_t) 0x";
-          OS.write_hex(catHash);
-          OS << "U";
-        } else {
-          OS << "MULLE_OBJC_NO_CATEGORYID";
-        }
-        OS << " },\n";
-      }
-      OS << "   { MULLE_OBJC_NO_CLASSID, MULLE_OBJC_NO_CATEGORYID }\n};\n";
-      OS << "static void *\n" << FnName
-         << "(" << SelfTypeName << " *self, mulle_objc_methodid_t _cmd, void *_param)"
-         << (LangOpts.ObjCNoAsmNames ? "" : " __asm__(\"\\\"" + ObjCName + "\\\"\")")
-         << ";\n"
-         << "static void *\n" << FnName
-         << "(" << SelfTypeName << " *self, mulle_objc_methodid_t _cmd, void *_param)\n"
-         << "{\n   return " << ArrName << ";\n}\n";
-      Rewrite.InsertTextBefore(D->getAtStartLoc(), Buf);
+      EmitDependencyStub(D, D->getAtStartLoc());
     // @mulle-objc@ dependency directive <
     } else if (M->hasBody())
       RewriteMethodDecl(M, D);
   }
 
   // @mulle-objc@ dependency directive: erase impl-scope @dependency directives >
-  {
-    unsigned ImplStartOff = SM->getFileOffset(D->getAtStartLoc());
-    unsigned ImplEndOff   = SM->getFileOffset(D->getEndLoc());
-    for (auto *DD : D->dependency_impls()) {
-      SourceLocation AtLoc = DD->getAtLoc();
-      if (AtLoc.isInvalid()) continue;
-      unsigned AtOff = SM->getFileOffset(AtLoc);
-      // Skip TU-level copies (their AtLoc is outside this @implementation).
-      if (AtOff < ImplStartOff || AtOff > ImplEndOff) continue;
-      // Scan raw buffer from ClassName forward to find ';', handles ClassName(Cat);
-      const char *p = SM->getCharacterData(DD->getLocation());
-      while (*p && *p != ';') ++p;
-      if (*p == ';') ++p;
-      unsigned Len = (SM->getCharacterData(AtLoc) <= p)
-          ? (unsigned)(p - SM->getCharacterData(AtLoc)) : 0;
-      if (Len > 0)
-        Rewrite.ReplaceText(AtLoc, Len, "");
-    }
-  }
+  EraseDependencyDirectives(D);
   // @mulle-objc@ dependency directive <
 
   // @synthesize: erase (accessor already emitted above); @dynamic: no-op comment
@@ -1342,6 +2251,9 @@ void RewriteMulleObjC::RewriteImplementationDecl(ObjCImplementationDecl *D) {
     Rewrite.ReplaceText(Beg, Len, Comment);
   }
 
+  EmitImplementationCPrototypes(D, SourceRange(D->getAtStartLoc(),
+                                               D->getEndLoc()));
+
   // Erase "@implementation ClassName" header line — find end of that line
   // D->getAtStartLoc() = '@', D->getLocation() = class name identifier
   // Advance past the class name to end of line
@@ -1351,8 +2263,12 @@ void RewriteMulleObjC::RewriteImplementationDecl(ObjCImplementationDecl *D) {
   unsigned Len = SM->getFileOffset(ImplEnd) - SM->getFileOffset(D->getAtStartLoc());
   Rewrite.ReplaceText(D->getAtStartLoc(), Len, "");
 
+  // @mulle-objc@ emit-c: erase @end >
   // Erase @end (4 chars)
-  Rewrite.ReplaceText(D->getEndLoc(), 4, "");
+  SourceLocation End = MulleObjCFindAtEnd(*SM, D->getAtStartLoc(), D->getEndLoc());
+  if (End.isValid())
+    Rewrite.ReplaceText(End, 4, "");
+  // @mulle-objc@ emit-c: erase @end <
 }
 
 // ---------------------------------------------------------------------------
@@ -1418,6 +2334,29 @@ std::string RewriteMulleObjC::ObjCEncodeType(QualType T) {
 // ---------------------------------------------------------------------------
 // Print a QualType as C — map ObjC types to C equivalents
 // ---------------------------------------------------------------------------
+// @mulle-objc@ emit-c: nested ObjC types in function pointers >
+static bool MulleObjCTypeNeedsRewrite(QualType T) {
+  if (T.isNull())
+    return false;
+  if (T->isObjCObjectPointerType() || T->isObjCIdType() ||
+      T->isObjCClassType() || T->isObjCSelType())
+    return true;
+  if (auto *PT = T->getAs<PointerType>())
+    return MulleObjCTypeNeedsRewrite(PT->getPointeeType());
+  if (auto *FPT = T->getAs<FunctionProtoType>()) {
+    if (MulleObjCTypeNeedsRewrite(FPT->getReturnType()))
+      return true;
+    for (unsigned i = 0; i < FPT->getNumParams(); ++i)
+      if (MulleObjCTypeNeedsRewrite(FPT->getParamType(i)))
+        return true;
+    return false;
+  }
+  if (auto *FNT = T->getAs<FunctionNoProtoType>())
+    return MulleObjCTypeNeedsRewrite(FNT->getReturnType());
+  return false;
+}
+// @mulle-objc@ emit-c: nested ObjC types in function pointers <
+
 std::string RewriteMulleObjC::PrintType(QualType T) {
   // @mulle-objc@ use OBJC_CLASS_ prefix for ObjC class pointer types >
   // ObjC class pointer: Foo * -> OBJC_CLASS_Foo *
@@ -1425,8 +2364,10 @@ std::string RewriteMulleObjC::PrintType(QualType T) {
     if (T->isObjCIdType())
       return "void *";
     if (auto *OPT = T->getAs<ObjCObjectPointerType>()) {
-      if (auto *ID = OPT->getInterfaceDecl())
+      if (auto *ID = OPT->getInterfaceDecl()) {
+        NeededClassTypes.insert(ID->getNameAsString());
         return "OBJC_CLASS_" + ID->getNameAsString() + " *";
+      }
     }
     return "void *";
   }
@@ -1441,7 +2382,16 @@ std::string RewriteMulleObjC::PrintType(QualType T) {
     QualType Pointee = PT->getPointeeType();
     if (Pointee->isObjCObjectPointerType() || Pointee->isObjCIdType())
       return "void **";
+    // @mulle-objc@ emit-c: nested ObjC types in function pointers >
+    if (Pointee->getAs<FunctionProtoType>() ||
+        Pointee->getAs<FunctionNoProtoType>())
+      return PrintTypeDecl(T, "");
+    // @mulle-objc@ emit-c: nested ObjC types in function pointers <
   }
+  // @mulle-objc@ emit-c: nested ObjC types in function pointers >
+  if (T->getAs<FunctionProtoType>() || T->getAs<FunctionNoProtoType>())
+    return PrintTypeDecl(T, "");
+  // @mulle-objc@ emit-c: nested ObjC types in function pointers <
   // @mulle-objc@ use OBJC_CLASS_ prefix for ObjC class pointer types <
   // Anonymous struct/union with no typedef name — emit inline definition
   // @mulle-objc@ anonymous struct/union ivar support >
@@ -1453,7 +2403,7 @@ std::string RewriteMulleObjC::PrintType(QualType T) {
       llvm::raw_string_ostream OS(S);
       OS << (RD->isUnion() ? "union" : "struct") << " { ";
       for (auto *FD : RD->fields())
-        OS << PrintType(FD->getType()) << " " << FD->getNameAsString() << "; ";
+        OS << PrintTypeDecl(FD->getType(), FD->getNameAsString()) << "; ";
       OS << "}";
       return OS.str();
     }
@@ -1463,6 +2413,12 @@ std::string RewriteMulleObjC::PrintType(QualType T) {
   std::string S;
   llvm::raw_string_ostream OS(S);
   T.print(OS, Context->getPrintingPolicy());
+  // Clang's size_t builtin can print as __size_t, which is not a spelling
+  // available to the generated C file.
+  if (S == "__size_t")
+    return "size_t";
+  if (S == "__ssize_t")
+    return "ssize_t";
   return OS.str();
 }
 
@@ -1491,6 +2447,47 @@ RewriteMulleObjC::ClassIvarOffset(const ObjCInterfaceDecl *ClassInterface,
   return 0;
 }
 // @mulle-objc@ class interface: class ivar access <
+// @mulle-objc@ emit-c: function pointer declarators >
+std::string RewriteMulleObjC::PrintTypeDecl(QualType T, const std::string &Name) {
+  if (auto *PT = T->getAs<PointerType>()) {
+    QualType Pointee = PT->getPointeeType();
+    if (Pointee->getAs<FunctionProtoType>() ||
+        Pointee->getAs<FunctionNoProtoType>())
+      return PrintTypeDecl(Pointee, "(*" + Name + ")");
+    return PrintTypeDecl(Pointee, "*" + Name);
+  }
+  if (auto *BPT = T->getAs<BlockPointerType>())
+    return PrintTypeDecl(BPT->getPointeeType(), "(^" + Name + ")");
+  if (auto *FPT = T->getAs<FunctionProtoType>()) {
+    std::string S;
+    llvm::raw_string_ostream OS(S);
+    OS << PrintType(FPT->getReturnType()) << " " << Name << "(";
+    if (FPT->getNumParams() == 0 && !FPT->isVariadic())
+      OS << "void";
+    for (unsigned i = 0; i < FPT->getNumParams(); ++i) {
+      if (i)
+        OS << ", ";
+      OS << PrintTypeDecl(FPT->getParamType(i), "");
+    }
+    if (FPT->isVariadic()) {
+      if (FPT->getNumParams())
+        OS << ", ";
+      OS << "...";
+    }
+    OS << ")";
+    return OS.str();
+  }
+  if (auto *FNT = T->getAs<FunctionNoProtoType>())
+    return PrintType(FNT->getReturnType()) + " " + Name + "()";
+  std::string S = PrintType(T);
+  if (!Name.empty()) {
+    S += " ";
+    S += Name;
+  }
+  return S;
+}
+// @mulle-objc@ emit-c: function pointer declarators <
+
 // ---------------------------------------------------------------------------
 // Rewrite a single method to a C function
 // ---------------------------------------------------------------------------
@@ -1529,7 +2526,7 @@ void RewriteMulleObjC::RewriteMethodDecl(ObjCMethodDecl *M,
     llvm::raw_string_ostream SDef(ParamStructDef);
     SDef << "struct " << StructName << " { ";
     for (auto *FD : RD->fields())
-      SDef << PrintType(FD->getType()) << " " << FD->getNameAsString() << "; ";
+      SDef << PrintTypeDecl(FD->getType(), FD->getNameAsString()) << "; ";
     SDef << "};\n";
 
     llvm::raw_string_ostream UOS(Unpack);
@@ -1538,12 +2535,12 @@ void RewriteMulleObjC::RewriteMethodDecl(ObjCMethodDecl *M,
     if (M->isVariadic()) {
       // _param is already typed struct pointer in the signature.
       for (auto *FD : RD->fields())
-        UOS << "  " << PrintType(FD->getType()) << " " << FD->getNameAsString()
+        UOS << "  " << PrintTypeDecl(FD->getType(), FD->getNameAsString())
             << " = _param->" << FD->getNameAsString() << ";\n";
     } else {
       // Multi-arg is always passed by pointer to struct (never tiny-packed).
       for (auto *FD : RD->fields())
-        UOS << "  " << PrintType(FD->getType()) << " " << FD->getNameAsString()
+        UOS << "  " << PrintTypeDecl(FD->getType(), FD->getNameAsString())
             << " = ((struct " << StructName << " *)_param)->"
             << FD->getNameAsString() << ";\n";
     }
@@ -1558,11 +2555,11 @@ void RewriteMulleObjC::RewriteMethodDecl(ObjCMethodDecl *M,
     if (M->isMetaABIVoidPointerParam()) {
       // _param IS the struct value packed into the void* slot (not a pointer).
       // This is set only when: single tiny-struct param + void return.
-      UOS << "  " << PrintType(PTy) << " " << P->getNameAsString() << ";\n";
+      UOS << "  " << PrintTypeDecl(PTy, P->getNameAsString()) << ";\n";
       UOS << "  *(void **)&" << P->getNameAsString() << " = _param;\n";
     } else {
-      UOS << "  " << PrintType(PTy) << " " << P->getNameAsString()
-          << " = *(" << PrintType(PTy) << " *)_param;\n";
+      UOS << "  " << PrintTypeDecl(PTy, P->getNameAsString())
+          << " = *(" << PrintTypeDecl(Context->getPointerType(PTy), "") << ")_param;\n";
     }
     // @mulle-objc@ tiny-struct single-param unpack <
   }
@@ -1575,14 +2572,16 @@ void RewriteMulleObjC::RewriteMethodDecl(ObjCMethodDecl *M,
   std::string ParamType = (M->isVariadic() && RD)
       ? "struct " + CName + "_t *"
       : "void *";
+  std::string WrapperRet =
+      M->getReturnType()->isVoidType() ? "void " : "void *";
   // Build the C function signature with __asm__ for the ObjC name
   std::string Sig;
   llvm::raw_string_ostream SigOS(Sig);
-  SigOS << "static void *" << CName
+  SigOS << "static " << WrapperRet << CName
         << "(" << SelfType << "self, mulle_objc_methodid_t _cmd, " << ParamType << "_param)"
         << (LangOpts.ObjCNoAsmNames ? "" : " __asm__(\"\\\"" + ObjCName + "\\\"\")")
         << ";\n"
-        << "static void *" << CName
+        << "static " << WrapperRet << CName
         << "(" << SelfType << "self, mulle_objc_methodid_t _cmd, " << ParamType << "_param)\n";
 
   // Rewrite inner ObjC expressions in the body first
@@ -1593,17 +2592,12 @@ void RewriteMulleObjC::RewriteMethodDecl(ObjCMethodDecl *M,
   CurrentMethod = nullptr;
   std::string BodyText = Rewrite.getRewrittenText(M->getBody()->getSourceRange());
 
-  // Inject unpack locals after opening brace, and ensure void methods return 0
+  // Inject unpack locals after opening brace
   std::string FuncBody;
-  bool isVoidReturn = M->getReturnType()->isVoidType();
   if (!Unpack.empty() && !BodyText.empty() && BodyText[0] == '{')
     FuncBody = "{\n" + Unpack + BodyText.substr(1);
   else
     FuncBody = BodyText;
-  // void ObjC methods need explicit return 0 since C function returns void*
-  if (isVoidReturn && !FuncBody.empty() && FuncBody.back() == '}')
-    FuncBody.insert(FuncBody.size() - 1, " return 0;");
-
   std::string Full = ParamStructDef + Sig + FuncBody;
 
   SourceRange MRange(M->getBeginLoc(), M->getBody()->getEndLoc());
@@ -1630,26 +2624,38 @@ void RewriteMulleObjC::RewriteCategoryImplDecl(ObjCCategoryImplDecl *D) {
       while (*q && *q != ';') ++q;
       if (*q == ';') ++q;
       Rewrite.ReplaceText(M->getBeginLoc().getLocWithOffset(p - Start), q - p, "");
+    } else if (M->isSynthesizedDependencies()) {
+      // Emitted by EmitDependencyStub below.
     } else if (M->hasBody())
       RewriteMethodDecl(M, D->getClassInterface());
   }
 
-  // Erase @implementation Foo (Cat) header up to first method
-  SourceLocation EraseEnd;
-  for (auto *M : D->methods())
-    if (M->hasBody()) { EraseEnd = M->getBeginLoc(); break; }
+  SourceRange IR(D->getAtStartLoc(), D->getEndLoc());
+  EmitImplementationCPrototypes(D, IR);
 
-  if (EraseEnd.isValid()) {
-    unsigned Len = SM->getFileOffset(EraseEnd) - SM->getFileOffset(D->getAtStartLoc());
-    Rewrite.ReplaceText(D->getAtStartLoc(), Len, "");
-  } else {
-    // Empty category impl — erase everything from @implementation to @end inclusive
-    unsigned Len = SM->getFileOffset(D->getEndLoc()) + 4 - SM->getFileOffset(D->getAtStartLoc());
-    Rewrite.ReplaceText(D->getAtStartLoc(), Len, "");
-    return; // @end already erased above
-  }
+  // @mulle-objc@ dependency directive >
+  EmitDependencyStub(D, D->getAtStartLoc());
+  EraseDependencyDirectives(D);
+  // @mulle-objc@ dependency directive <
+
+  // Erase only the @implementation Foo (Cat) line, not C declarations before
+  // the first method. Those declarations are valid C and must be preserved.
+  const char *LinePtr = SM->getCharacterData(D->getAtStartLoc());
+  const char *LineEnd = LinePtr;
+  while (*LineEnd && *LineEnd != '\n')
+    ++LineEnd;
+  SourceLocation ImplEnd =
+      D->getAtStartLoc().getLocWithOffset(LineEnd - LinePtr);
+  unsigned Len =
+      SM->getFileOffset(ImplEnd) - SM->getFileOffset(D->getAtStartLoc());
+  Rewrite.ReplaceText(D->getAtStartLoc(), Len, "");
+
+  // @mulle-objc@ emit-c: erase @end >
   // Erase @end
-  Rewrite.ReplaceText(D->getEndLoc(), 4, "");
+  SourceLocation End = MulleObjCFindAtEnd(*SM, D->getAtStartLoc(), D->getEndLoc());
+  if (End.isValid())
+    Rewrite.ReplaceText(End, 4, "");
+  // @mulle-objc@ emit-c: erase @end <
 }
 
 void RewriteMulleObjC::RewriteProtocolDecl(ObjCProtocolDecl *D) {
@@ -1696,11 +2702,160 @@ void RewriteMulleObjC::RewriteSelectorExpr(ObjCSelectorExpr *E) {
   OS << "((mulle_objc_methodid_t) 0x";
   OS.write_hex(hash);
   OS << "UL) /* @selector(" << selStr << ") */";
-  ReplaceText(E->getSourceRange(), OS.str());
+  ReplaceText(E->getSourceRange(), OS.str(), true);
 }
 
+// @mulle-objc@ emit-c: @protocol() expression >
+void RewriteMulleObjC::RewriteProtocolExpr(ObjCProtocolExpr *E) {
+  // @protocol(foo) returns a mulle_objc_protocolid_t in mulle-objc.
+  HasObjCContent = true;
+  ObjCProtocolDecl *P = E->getProtocol();
+  if (!P)
+    return;
+  std::string Name = P->getNameAsString();
+  uint32_t hash = MulleObjCUniqueIdHashForString(Name);
+  std::string S;
+  llvm::raw_string_ostream OS(S);
+  OS << "((mulle_objc_protocolid_t) 0x";
+  OS.write_hex(hash);
+  OS << "UL) /* @protocol(" << Name << ") */";
+  ReplaceText(E->getSourceRange(), OS.str(), true);
+}
+// @mulle-objc@ emit-c: @protocol() expression <
+
+// @mulle-objc@ use OBJC_CLASS_ prefix for class typedef >
+void RewriteMulleObjC::RewriteTypeLoc(TypeLoc TL) {
+  if (TL.isNull() || TL.getType().isNull() || !TL.getBeginLoc().isValid())
+    return;
+  if (auto ATL = TL.getAs<AttributedTypeLoc>()) {
+    TypeLoc Modified = ATL.getModifiedLoc();
+    if (!Modified.isNull()) {
+      QualType MT = Modified.getType();
+      if (MT->isObjCObjectPointerType() || MT->isObjCIdType() ||
+          MT->isObjCClassType() || MT->isObjCSelType()) {
+        // Ownership qualifiers are spelled before the ObjC type and have no C
+        // equivalent. Drop them, then rewrite the modified type normally.
+        if (ATL.isQualifier()) {
+          SourceRange AR = ATL.getLocalSourceRange();
+          if (AR.isValid())
+            ReplaceText(AR, "");
+        }
+        RewriteTypeLoc(Modified);
+        return;
+      }
+    }
+  }
+
+  if (auto FPTL = TL.getAs<FunctionProtoTypeLoc>()) {
+    RewriteTypeLoc(FPTL.getReturnLoc());
+    for (auto *P : FPTL.getParams())
+      if (P->getTypeSourceInfo())
+        RewriteTypeLoc(P->getTypeSourceInfo()->getTypeLoc());
+    return;
+  }
+
+  QualType T = TL.getType();
+  if (T->isObjCObjectPointerType() || T->isObjCIdType() ||
+      T->isObjCClassType() || T->isObjCSelType()) {
+    SourceRange R = TL.getSourceRange();
+    if (R.isValid()) {
+      auto Key = std::make_pair(R.getBegin().getRawEncoding(),
+                                R.getEnd().getRawEncoding());
+      if (!RewrittenTypeRanges.insert(Key).second)
+        return;
+      ReplaceText(R, PrintType(T));
+    }
+    return;
+  }
+
+  if (TypeLoc Next = TL.getNextTypeLoc())
+    RewriteTypeLoc(Next);
+}
+// @mulle-objc@ use OBJC_CLASS_ prefix for class typedef <
+
+// @mulle-objc@ emit-c: subclass-to-superclass pointer conversion >
+// The emitted class structs are unrelated C structs, unlike ObjC object
+// pointers. Make the legal upcast explicit where the source relied on it.
+static const ObjCInterfaceDecl *MulleObjCInterfaceOf(QualType T) {
+  if (auto *OPT = T->getAs<ObjCObjectPointerType>())
+    return OPT->getInterfaceDecl();
+  return nullptr;
+}
+
+static bool MulleObjCIsSubclassOf(const ObjCInterfaceDecl *Sub,
+                                  const ObjCInterfaceDecl *Base) {
+  for (const ObjCInterfaceDecl *C = Sub; C; C = C->getSuperClass())
+    if (C->getCanonicalDecl() == Base->getCanonicalDecl())
+      return true;
+  return false;
+}
+
+bool RewriteMulleObjC::NeedsClassCast(QualType From, QualType To) const {
+  const ObjCInterfaceDecl *FromI =
+      MulleObjCInterfaceOf(From.getUnqualifiedType());
+  const ObjCInterfaceDecl *ToI =
+      MulleObjCInterfaceOf(To.getUnqualifiedType());
+  if (!FromI || !ToI || FromI->getCanonicalDecl() == ToI->getCanonicalDecl())
+    return false;
+  return MulleObjCIsSubclassOf(FromI, ToI);
+}
+
+void RewriteMulleObjC::InsertClassCast(Expr *E, QualType To) {
+  if (!E)
+    return;
+  // Clang records the ObjC-legal conversion as an ImplicitCastExpr whose type
+  // is already the superclass. Look through it to find the C type that the
+  // expression will actually have in the output.
+  QualType From = E->IgnoreParenImpCasts()->getType();
+  if (!NeedsClassCast(From, To))
+    return;
+  SourceLocation Loc = E->getBeginLoc();
+  if (!Loc.isValid())
+    return;
+  // A macro argument is spelled at the invocation; a macro body is shared and
+  // must not be edited at its definition.
+  if (SM->isMacroArgExpansion(Loc))
+    Loc = SM->getSpellingLoc(Loc);
+  else if (SM->isMacroBodyExpansion(Loc))
+    return;
+  if (!Loc.isValid())
+    return;
+  Rewrite.InsertTextBefore(Loc, "(" + PrintType(To.getUnqualifiedType()) + ")");
+}
+// @mulle-objc@ emit-c: subclass-to-superclass pointer conversion <
+
 void RewriteMulleObjC::RewriteDeclStmt(DeclStmt *S) {
+  // @mulle-objc@ emit-c: multi-declarator id/Class >
+  // `id p, q;` has one type token and two declarators. Replacing the type
+  // with `void *` would leave `void * p, q;`, where q is a plain void. Add a
+  // star to each declarator after the first so all of them stay pointers.
+  unsigned VarCount = 0;
+  bool MultiId = true;
   for (auto *D : S->decls()) {
+    auto *VD = dyn_cast<VarDecl>(D);
+    if (!VD)
+      continue;
+    ++VarCount;
+    QualType T = VD->getType();
+    if (!T->isObjCIdType() && !T->isObjCClassType())
+      MultiId = false;
+  }
+  MultiId = MultiId && VarCount > 1;
+  // @mulle-objc@ emit-c: multi-declarator id/Class <
+
+  bool FirstVar = true;
+  for (auto *D : S->decls()) {
+    if (auto *VD = dyn_cast<VarDecl>(D)) {
+      if (TypeSourceInfo *TSI = VD->getTypeSourceInfo())
+        RewriteTypeLoc(TSI->getTypeLoc());
+      if (Expr *Init = VD->getInit())
+        InsertClassCast(Init, VD->getType());
+      // @mulle-objc@ emit-c: multi-declarator id/Class >
+      if (MultiId && !FirstVar && VD->getLocation().isValid())
+        Rewrite.InsertTextBefore(VD->getLocation(), "*");
+      FirstVar = false;
+      // @mulle-objc@ emit-c: multi-declarator id/Class <
+    }
     // Handle @defs(ClassName) inside a local struct declaration
     if (auto *RD = dyn_cast<RecordDecl>(D)) {
       for (auto *Field : RD->fields()) {
@@ -1725,17 +2880,6 @@ void RewriteMulleObjC::RewriteDeclStmt(DeclStmt *S) {
       }
       continue;
     }
-    auto *VD = dyn_cast<VarDecl>(D);
-    if (!VD) continue;
-    QualType T = VD->getType().getUnqualifiedType();
-    if (!T->isObjCObjectPointerType() && !T->isObjCIdType()) continue;
-    // Replace everything from start of decl to start of variable name with the C type
-    SourceLocation Start   = VD->getBeginLoc();
-    SourceLocation NameLoc = VD->getLocation();
-    if (NameLoc.isInvalid() || Start.isInvalid()) continue;
-    unsigned Len = SM->getFileOffset(NameLoc) - SM->getFileOffset(Start);
-    if (Len == 0) continue;
-    Rewrite.ReplaceText(Start, Len, PrintType(T) + " ");
   }
 }
 
@@ -1754,22 +2898,27 @@ void RewriteMulleObjC::RewriteThrowStmt(ObjCAtThrowStmt *S) {
         E->getEndLoc(), 0, *SM, LangOpts);
     Rewrite.InsertTextBefore(ExprEnd, ", 0)");
   } else {
-    // bare @throw; -> rethrow
-    Rewrite.ReplaceText(S->getBeginLoc(),
-        Rewrite.getRangeSize(S->getSourceRange()),
-        "mulle_objc_exception_throw(_rethrow, 0)");
+    // bare @throw; -> rethrow the exception extracted by the enclosing
+    // @catch block. Replace through the semicolon as the AST range of a
+    // bare throw does not necessarily include it.
+    const char *Start = SM->getCharacterData(S->getBeginLoc());
+    const char *P = Start;
+    while (*P && *P != ';') ++P;
+    if (*P == ';') ++P;
+    Rewrite.ReplaceText(S->getBeginLoc(), P - Start,
+                        "mulle_objc_exception_throw(_e, 0);");
   }
 }
 
 void RewriteMulleObjC::RewriteForCollectionStmt(ObjCForCollectionStmt *S) {
   // for (Type var in collection) body
   // ->
-  // { NSFastEnumerationState _fe_state = {0};
+  // { struct __objcFastEnumerationState _fe_state = {0};
   //   id _fe_buf[16];
-  //   NSUInteger _fe_count, _fe_idx, _fe_mutations;
+  //   uintptr_t _fe_count, _fe_idx, _fe_mutations;
   //   Type var;
-  //   _fe_count = (NSUInteger)(intptr_t)mulle_objc_object_call(collection, hash,
-  //       &(struct{NSFastEnumerationState *rover_; id *objects_; NSUInteger count_;}){&_fe_state, _fe_buf, 16});
+  //   _fe_count = (uintptr_t)(intptr_t)mulle_objc_object_call(collection, hash,
+  //       &(struct{struct __objcFastEnumerationState *rover_; id *objects_; uintptr_t count_;}){&_fe_state, _fe_buf, 16});
   //   if (_fe_count) { _fe_mutations = *_fe_state.mutationsPtr; _fe_idx = 0;
   //     for (;;) {
   //       if (_fe_idx >= _fe_count) {
@@ -1803,7 +2952,7 @@ void RewriteMulleObjC::RewriteForCollectionStmt(ObjCForCollectionStmt *S) {
   if (auto *DS = dyn_cast<DeclStmt>(S->getElement())) {
     auto *VD = cast<VarDecl>(DS->getSingleDecl());
     varName = VD->getNameAsString();
-    varDecl = PrintType(VD->getType()) + " " + varName + ";\n  ";
+    varDecl = PrintTypeDecl(VD->getType(), varName) + ";\n  ";
   } else {
     varName = Rewrite.getRewrittenText(S->getElement()->getSourceRange());
   }
@@ -1817,15 +2966,15 @@ void RewriteMulleObjC::RewriteForCollectionStmt(ObjCForCollectionStmt *S) {
   // call helper macro — use temp var to avoid macro comma issues
   std::string feParam = "_fe_param" + idx;
   std::string callExpr =
-    "({ struct { NSFastEnumerationState *rover_; void **objects_; NSUInteger count_; } " + feParam +
+    "({ struct { struct __objcFastEnumerationState *rover_; void **objects_; uintptr_t count_; } " + feParam +
     " = { &" + state + ", (void **)" + buf + ", 16 }; "
-    "(NSUInteger)(intptr_t)mulle_objc_object_call_c(" + collText + ", " + hashStr +
+    "(uintptr_t)(intptr_t)mulle_objc_object_call_c(" + collText + ", " + hashStr +
     ", &" + feParam + "); })";
 
   std::string R;
-  R += "{ NSFastEnumerationState " + state + " = { 0 };\n";
+  R += "{ struct __objcFastEnumerationState " + state + " = { 0 };\n";
   R += "  void *" + buf + "[16];\n";
-  R += "  NSUInteger " + count + ", " + fidx + ", " + muts + ";\n";
+  R += "  uintptr_t " + count + ", " + fidx + ", " + muts + ";\n";
   R += "  " + varDecl;
   R += "  " + count + " = " + callExpr + ";\n";
   R += "  if (" + count + ") { " + muts + " = *" + state + ".mutationsPtr; " + fidx + " = 0;\n";
@@ -1839,6 +2988,185 @@ void RewriteMulleObjC::RewriteForCollectionStmt(ObjCForCollectionStmt *S) {
 
   ReplaceText(S->getSourceRange(), R);
 }
+
+// @mulle-objc@ emit-c: @synchronized and literal expressions >
+void RewriteMulleObjC::RewriteSynchronizedStmt(ObjCAtSynchronizedStmt *S) {
+  HasObjCContent = true;
+  NeedsSynchronized = true;
+  static unsigned SyncCount = 0;
+  std::string idx = std::to_string(SyncCount++);
+  std::string obj = "_sync_obj_" + idx;
+  std::string exc = "_sync_exc_" + idx;
+  std::string err = "_sync_err_" + idx;
+  std::string Expr = Rewrite.getRewrittenText(
+      MulleObjCSpellingRange(Rewrite, S->getSynchExpr()->getSourceRange()));
+  std::string Body = Rewrite.getRewrittenText(S->getSynchBody()->getSourceRange());
+
+  std::string R;
+  R += "{ void *" + obj + " = (void *) (" + Expr + ");\n";
+  R += "  mulle_objc_sync_enter(" + obj + ");\n";
+  R += "  { struct { void *exception; void *previous; void *unused[2]; jmp_buf buf; } "
+       + exc + ";\n";
+  R += "    mulle_objc_exception_tryenter(&" + exc + ", 0);\n";
+  R += "    if( ! _setjmp(" + exc + ".buf))\n";
+  R += "    " + Body + "\n";
+  R += "    else {\n";
+  R += "      void *" + err + " = mulle_objc_exception_extract(&" + exc + ", 0);\n";
+  R += "      mulle_objc_exception_tryexit(&" + exc + ", 0);\n";
+  R += "      mulle_objc_sync_exit(" + obj + ");\n";
+  R += "      mulle_objc_exception_throw(" + err + ", 0);\n";
+  R += "    }\n";
+  R += "    mulle_objc_exception_tryexit(&" + exc + ", 0);\n";
+  R += "    mulle_objc_sync_exit(" + obj + ");\n";
+  R += "  }\n";
+  R += "}";
+  ReplaceText(S->getSourceRange(), R);
+}
+
+std::string RewriteMulleObjC::EmitClassMessageCall(
+    ObjCMethodDecl *M, QualType ResultTy,
+    const std::vector<std::string> &ArgTexts,
+    const std::vector<QualType> &ArgTypes,
+    const std::string &Prelude) {
+  if (!M || ArgTexts.size() != ArgTypes.size() || ArgTexts.empty())
+    return "";
+  ObjCInterfaceDecl *ID = M->getClassInterface();
+  if (!ID)
+    return "";
+
+  uint32_t classId = MulleObjCUniqueIdHashForString(ID->getNameAsString());
+  std::string classHex;
+  llvm::raw_string_ostream CH(classHex);
+  CH << "0x"; CH.write_hex(classId); CH << "U";
+
+  uint32_t selId = MulleObjCUniqueIdHashForString(M->getSelector().getAsString());
+  std::string selHex;
+  llvm::raw_string_ostream SH(selHex);
+  SH << "(mulle_objc_methodid_t) 0x"; SH.write_hex(selId); SH << "UL";
+
+  static unsigned LitCount = 0;
+  std::string tmp = "_lit_p" + std::to_string(LitCount++);
+
+  std::string S;
+  llvm::raw_string_ostream OS(S);
+  OS << "({ ";
+  if (!Prelude.empty())
+    OS << Prelude;
+  if (ArgTexts.size() == 1) {
+    OS << PrintType(ArgTypes[0]) << " " << tmp << " = " << ArgTexts[0] << "; ";
+    OS << "mulle_objc_object_call_c("
+       << "mulle_objc_lookup_class_c(0, (mulle_objc_classid_t) " << classHex
+       << "), " << selHex << ", &" << tmp << "); })";
+  } else {
+    OS << "struct { ";
+    for (unsigned i = 0; i < ArgTypes.size(); ++i)
+      OS << PrintTypeDecl(ArgTypes[i], "a" + std::to_string(i)) << "; ";
+    OS << "} " << tmp << " = { ";
+    for (unsigned i = 0; i < ArgTexts.size(); ++i) {
+      if (i) OS << ", ";
+      OS << ArgTexts[i];
+    }
+    OS << " }; ";
+    OS << "mulle_objc_object_call_c("
+       << "mulle_objc_lookup_class_c(0, (mulle_objc_classid_t) " << classHex
+       << "), " << selHex << ", &" << tmp << "); })";
+  }
+  return OS.str();
+}
+
+void RewriteMulleObjC::RewriteBoxedExpr(ObjCBoxedExpr *E) {
+  HasObjCContent = true;
+  ObjCMethodDecl *M = E->getBoxingMethod();
+  if (!M)
+    return;
+  std::string Arg = Rewrite.getRewrittenText(
+      MulleObjCSpellingRange(Rewrite, E->getSubExpr()->getSourceRange()));
+  std::vector<std::string> Texts;
+  std::vector<QualType> Types;
+  std::string Prelude;
+
+  if (M->param_size() == 1) {
+    Texts.push_back(Arg);
+    Types.push_back(M->getParamDecl(0)->getType());
+  } else if (M->param_size() == 2 &&
+             E->getSubExpr()->getType()->isRecordType()) {
+    static unsigned BoxCount = 0;
+    std::string tmp = "_lit_box" + std::to_string(BoxCount++);
+    std::string Enc;
+    Context->getObjCEncodingForType(E->getSubExpr()->getType(), Enc);
+    Prelude = PrintType(E->getSubExpr()->getType()) + " " + tmp + " = " + Arg + "; ";
+    Texts.push_back("&" + tmp);
+    Types.push_back(M->getParamDecl(0)->getType());
+    Texts.push_back("\"" + MulleObjCEscapeCString(Enc) + "\"");
+    Types.push_back(M->getParamDecl(1)->getType());
+  } else {
+    return;
+  }
+
+  std::string Call = EmitClassMessageCall(M, E->getType(), Texts, Types, Prelude);
+  if (!Call.empty())
+    ReplaceText(E->getSourceRange(), Call);
+}
+
+void RewriteMulleObjC::RewriteObjCArrayLiteral(ObjCArrayLiteral *E) {
+  HasObjCContent = true;
+  ObjCMethodDecl *M = E->getArrayWithObjectsMethod();
+  if (!M || M->param_size() != 2)
+    return;
+  unsigned N = E->getNumElements();
+  static unsigned LitCount = 0;
+  std::string idx = std::to_string(LitCount++);
+  std::string objs = "_lit_objs_" + idx;
+  std::string Prelude = "void *" + objs + "[" + std::to_string(N ? N : 1) + "] = { ";
+  for (unsigned i = 0; i < N; ++i) {
+    if (i) Prelude += ", ";
+    Prelude += Rewrite.getRewrittenText(
+        MulleObjCSpellingRange(Rewrite, E->getElement(i)->getSourceRange()));
+  }
+  Prelude += " }; ";
+
+  std::vector<std::string> Texts = {objs, std::to_string(N)};
+  std::vector<QualType> Types = {M->getParamDecl(0)->getType(),
+                                 M->getParamDecl(1)->getType()};
+  std::string Call = EmitClassMessageCall(M, E->getType(), Texts, Types, Prelude);
+  if (!Call.empty())
+    ReplaceText(E->getSourceRange(), Call);
+}
+
+void RewriteMulleObjC::RewriteObjCDictionaryLiteral(ObjCDictionaryLiteral *E) {
+  HasObjCContent = true;
+  ObjCMethodDecl *M = E->getDictWithObjectsMethod();
+  if (!M || M->param_size() != 3)
+    return;
+  unsigned N = E->getNumElements();
+  static unsigned LitCount = 0;
+  std::string idx = std::to_string(LitCount++);
+  std::string vals = "_lit_vals_" + idx;
+  std::string keys = "_lit_keys_" + idx;
+  std::string ArraySize = std::to_string(N ? N : 1);
+  std::string Prelude = "void *" + vals + "[" + ArraySize + "] = { ";
+  for (unsigned i = 0; i < N; ++i) {
+    if (i) Prelude += ", ";
+    Prelude += Rewrite.getRewrittenText(MulleObjCSpellingRange(
+        Rewrite, E->getKeyValueElement(i).Value->getSourceRange()));
+  }
+  Prelude += " }; void *" + keys + "[" + ArraySize + "] = { ";
+  for (unsigned i = 0; i < N; ++i) {
+    if (i) Prelude += ", ";
+    Prelude += Rewrite.getRewrittenText(MulleObjCSpellingRange(
+        Rewrite, E->getKeyValueElement(i).Key->getSourceRange()));
+  }
+  Prelude += " }; ";
+
+  std::vector<std::string> Texts = {vals, keys, std::to_string(N)};
+  std::vector<QualType> Types = {M->getParamDecl(0)->getType(),
+                                 M->getParamDecl(1)->getType(),
+                                 M->getParamDecl(2)->getType()};
+  std::string Call = EmitClassMessageCall(M, E->getType(), Texts, Types, Prelude);
+  if (!Call.empty())
+    ReplaceText(E->getSourceRange(), Call);
+}
+// @mulle-objc@ emit-c: @synchronized and literal expressions <
 
 // @mulle-objc@ autoreleasepool rewrite >
 void RewriteMulleObjC::RewriteAutoreleasePoolStmt(ObjCAutoreleasePoolStmt *S)
@@ -1899,21 +3227,23 @@ void RewriteMulleObjC::RewriteTryStmt(ObjCAtTryStmt *S) {
     ObjCAtCatchStmt *FirstCatch = S->getCatchStmt(0);
     std::string ElseOpen;
     ElseOpen  = " else {\n";
-    ElseOpen += "  void *_rethrow = 0;\n";
     ElseOpen += "  void *_e = mulle_objc_exception_extract(&" + excVar + ", 0);\n";
+    ElseOpen += "  void *_rethrow = _e;\n";
     Rewrite.InsertTextBefore(FirstCatch->getBeginLoc(), ElseOpen);
 
     for (unsigned i = 0; i < NumCatch; ++i) {
       ObjCAtCatchStmt *Catch = S->getCatchStmt(i);
       VarDecl *CatchVar = Catch->getCatchParamDecl();
 
+      std::string CatchPrefix = i == 0 ? "if " : "else if ";
+
       if (!CatchVar) {
-        // @catch (...) — catch all
-        // Replace "@catch (...)" with "if (1)"
+        // @catch (...) — catch all. Clearing _rethrow makes the trailing
+        // rethrow a no-op when this clause handles the exception.
         Rewrite.ReplaceText(Catch->getBeginLoc(),
             SM->getFileOffset(Catch->getRParenLoc()) + 1
             - SM->getFileOffset(Catch->getBeginLoc()),
-            "if (1)");
+            CatchPrefix + "((_rethrow = 0, 1))");
       } else {
         QualType T = CatchVar->getType();
         std::string CatchClass;
@@ -1927,12 +3257,12 @@ void RewriteMulleObjC::RewriteTryStmt(ObjCAtTryStmt *S) {
 
         std::string Cond;
         if (CatchClass.empty() || CatchClass == "id")
-          Cond = "if (1)";
+          Cond = CatchPrefix + "((_rethrow = 0, 1))";
         else {
           std::string hex;
           llvm::raw_string_ostream HS(hex);
           HS << "0x"; HS.write_hex(classId); HS << "U";
-          Cond = "if (mulle_objc_exception_match(_e, 0, (mulle_objc_classid_t) " + hex + "))";
+          Cond = CatchPrefix + "(mulle_objc_exception_match(_e, 0, (mulle_objc_classid_t) " + hex + "))";
         }
 
         // Replace "@catch (Type *var)" with "if (match) { Type *var = _e;"
@@ -1940,7 +3270,8 @@ void RewriteMulleObjC::RewriteTryStmt(ObjCAtTryStmt *S) {
             - SM->getFileOffset(Catch->getBeginLoc());
         std::string CatchType = PrintType(T);
         Rewrite.ReplaceText(Catch->getBeginLoc(), CatchHdrLen,
-            Cond + " { " + CatchType + " " + CatchVarName + " = (" + CatchType + ") _e;");
+            Cond + " { _rethrow = 0; " + CatchType + " " + CatchVarName +
+            " = (" + CatchType + ") _e;");
 
         // Close the extra '{' after the catch body
         SourceLocation BodyEnd = Catch->getCatchBody()->getEndLoc();
@@ -1979,6 +3310,12 @@ void RewriteMulleObjC::RewriteReturnStmt(ReturnStmt *S) {
   Expr *RV = S->getRetValue();
   if (!RV) return;
   QualType T = RV->getType();
+  // @mulle-objc@ emit-c: subclass-to-superclass pointer conversion >
+  if (T->isObjCObjectPointerType() && CurrentMethod) {
+    InsertClassCast(RV, CurrentMethod->getReturnType());
+    return;
+  }
+  // @mulle-objc@ emit-c: subclass-to-superclass pointer conversion <
   // void* and ObjC pointer returns are already compatible with void*
   if (T->isPointerType() || T->isObjCObjectPointerType() || T->isVoidType())
     return;
@@ -2039,7 +3376,8 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
     if (!found)
       LoadSupers.push_back({superHash, superKey, classHash, methodHash});
   } else if (Kind == ObjCMessageExpr::Instance) {
-    Receiver = Rewrite.getRewrittenText(E->getInstanceReceiver()->getSourceRange());
+    Receiver = Rewrite.getRewrittenText(MulleObjCSpellingRange(
+        Rewrite, E->getInstanceReceiver()->getSourceRange()));
   } else {
     // class message — look up the infraclass at runtime
     ObjCInterfaceDecl *ID = E->getClassReceiver()
@@ -2083,20 +3421,20 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
   unsigned NumArgs = E->getNumArgs();
 
   if (isAggregateReturn) {
-    // @mulle-objc@ --mulle-objc-portable-call: aggregate return via mulle_metaabi_object_call >
+    // @mulle-objc@ --mulle-objc-portable-call: aggregate return via mulle_metaabi_call >
     if (LangOpts.ObjCPortableCall && !isSuper) {
       static unsigned PortAggCount = 0;
       std::string rName = "_mulle_r" + std::to_string(PortAggCount++);
       std::string retType = PrintType(RetTy);
-      OS << "({ " << retType << " " << rName << "; mulle_metaabi_object_call( &" << rName
+      OS << "({ " << retType << " " << rName << "; mulle_metaabi_call( &" << rName
          << ", " << Receiver << ", " << HashStr;
       for (unsigned i = 0; i < NumArgs; ++i)
         OS << ", " << MulleObjCRewrittenMessageArgument(Rewrite, E->getArg(i), *Context);
       OS << "); " << rName << "; })";
-      ReplaceText(E->getSourceRange(), OS.str());
+      ReplaceText(E->getSourceRange(), OS.str(), true);
       return;
     }
-    // @mulle-objc@ --mulle-objc-portable-call: aggregate return via mulle_metaabi_object_call <
+    // @mulle-objc@ --mulle-objc-portable-call: aggregate return via mulle_metaabi_call <
     // Build: ({ union { struct { args... } v; void *space; RetType rval; } _p = { .v = { args } };
     //          mulle_objc_object_call_c(recv, sel, &_p); _p.rval; })
     static unsigned AggCount = 0;
@@ -2110,7 +3448,7 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
       std::string fname = (i < NumSlots)
           ? Sel.getNameForSlot(i).str() + "_"
           : "_v" + std::to_string(i - NumSlots);
-      OS << PrintType(E->getArg(i)->getType()) << " " << fname << "; ";
+      OS << PrintTypeDecl(E->getArg(i)->getType(), fname) << "; ";
     }
     if (NumArgs == 0) OS << "void *_dummy; ";
     OS << "} v; void *space; " << retType << " rval; } " << pName;
@@ -2128,14 +3466,14 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
     else
       OS << "mulle_objc_object_call_c(" << Receiver << ", " << HashStr << ", &" << pName << ")";
     OS << "; " << pName << ".rval; })";
-    ReplaceText(E->getSourceRange(), OS.str());
+    ReplaceText(E->getSourceRange(), OS.str(), true);
     return;
   }
 
   // @mulle-objc@ --mulle-objc-portable-call >
   if (LangOpts.ObjCPortableCall && !isSuper) {
-    // Emit: ({ <RetType> _rval; mulle_metaabi_object_call( &_rval, obj, sel, args...); _rval; })
-    // For void: mulle_metaabi_object_call( , obj, sel, args...)
+    // Emit: ({ <RetType> _rval; mulle_metaabi_call( &_rval, obj, sel, args...); _rval; })
+    // For void: mulle_metaabi_call( mulle_metaabi_void, obj, sel, args...)
     // For ObjC/pointer returns: use void* to avoid macro type mismatch
     static unsigned PortCount = 0;
     std::string rName = "_mulle_r" + std::to_string(PortCount++);
@@ -2148,9 +3486,9 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
     OS << "({ ";
     if (!isVoid)
       OS << rType << " " << rName << "; ";
-    OS << "mulle_metaabi_object_call( ";
+    OS << "mulle_metaabi_call( ";
     if (isVoid)
-      OS << ", ";
+      OS << "mulle_metaabi_void, ";
     else
       OS << "&" << rName << ", ";
     OS << Receiver << ", " << HashStr;
@@ -2163,7 +3501,7 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
       OS << rName << "; ";
     }
     OS << "})";
-    ReplaceText(E->getSourceRange(), OS.str());
+    ReplaceText(E->getSourceRange(), OS.str(), true);
     return;
   }
   // @mulle-objc@ --mulle-objc-portable-call <
@@ -2199,20 +3537,15 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
         // known at rewrite time: no inline
         OS << fallback;
       } else {
-        // defer to downstream compiler — include trailing ';' inside the #if block
-        OS << "#if __MULLE_OBJC_INLINE_METHOD_CALLS__ >= 3\n";
+        // Defer to the downstream compiler. Preprocessor directives must start
+        // at column 0, so begin with a newline and leave the source ';' alone.
+        OS << "\n#if __MULLE_OBJC_INLINE_METHOD_CALLS__ >= 3\n";
         if (isRetain)
           OS << CastOpen << inlineFn << "(" << Receiver << ")" << CastClose;
         else
           OS << inlineFn << "(" << Receiver << ")";
-        OS << ";\n#else\n" << fallback << ";\n#endif\n";
-        // Extend range to swallow the trailing semicolon so we don't get '#endif;'
-        SourceLocation End = Lexer::findLocationAfterToken(
-            E->getEndLoc(), tok::semi, *SM, LangOpts, false);
-        SourceRange R = End.isValid()
-            ? SourceRange(E->getBeginLoc(), End.getLocWithOffset(-1))
-            : E->getSourceRange();
-        ReplaceText(R, OS.str());
+        OS << "\n#else\n" << fallback << "\n#endif\n";
+        ReplaceText(E->getSourceRange(), OS.str(), true);
         return;
       }
     }
@@ -2254,7 +3587,7 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
       std::string fname = (i < NumSlots)
           ? Sel.getNameForSlot(i).str() + "_"
           : "_v" + std::to_string(i - NumSlots);
-      TS << PrintType(E->getArg(i)->getType()) << " " << fname << "; ";
+      TS << PrintTypeDecl(E->getArg(i)->getType(), fname) << "; ";
     }
     TS << "}";
     OS << "({ " << structType << " " << tmpName << " = { ";
@@ -2268,7 +3601,7 @@ void RewriteMulleObjC::RewriteMessageExpr(ObjCMessageExpr *E) {
     OS << "; })";
   }
 
-  ReplaceText(E->getSourceRange(), OS.str());
+  ReplaceText(E->getSourceRange(), OS.str(), true);
 }
 
 void RewriteMulleObjC::RewriteStringLiteral(ObjCStringLiteral *E) {
@@ -2403,7 +3736,7 @@ void RewriteMulleObjC::RewriteStringLiteral(ObjCStringLiteral *E) {
     }
   }
 
-  ReplaceText(E->getSourceRange(), OS.str());
+  ReplaceText(E->getSourceRange(), OS.str(), true);
 }
 
 // @mulle-objc@ @signature >
@@ -2455,7 +3788,7 @@ void RewriteMulleObjC::RewriteSignatureExpr(ObjCSignatureExpr *E) {
   NSStringDefs += Def;
   OS << "((void *) &" << VarName << "._bits) /* @signature(" << Encoding << ") */";
 
-  ReplaceText(E->getSourceRange(), OS.str());
+  ReplaceText(E->getSourceRange(), OS.str(), true);
 }
 // @mulle-objc@ @signature <
 
@@ -2545,9 +3878,144 @@ void RewriteMulleObjC::RewriteInvocationExpr(ObjCInvocationExpr *E) {
 
 } // anonymous namespace
 
+// @mulle-objc@ emit-c selective macro expansion entry >
+bool clang::RewriteMulleObjCAction::BeginSourceFileAction(
+    CompilerInstance &CI) {
+  const FrontendInputFile &Input = getCurrentInput();
+  if (!Input.isFile() || Input.getKind().getFormat() == InputKind::Precompiled)
+    return true;
+
+  Preprocessor &PP = CI.getPreprocessor();
+  PP.AddPragmaHandler(new EmptyPragmaHandler("mulle_objc_macro_push"));
+  PP.AddPragmaHandler(new EmptyPragmaHandler("mulle_objc_macro_pop"));
+
+  auto MainFile = CI.getFileManager().getOptionalFileRef(Input.getFile());
+  if (!MainFile)
+    return true;
+
+  StringRef MainFileName = MainFile->getName();
+  std::string Text;
+  if (!MulleMacroReadMainFile(CI, MainFileName, Text))
+    return true;
+
+  bool Changed = false;
+  if (!MulleMacroExpandMainFile(CI, MainFileName, Text, Changed,
+                                CI.getInvocation()))
+    return true;
+  if (!Changed)
+    return true;
+
+  auto Buffer = llvm::MemoryBuffer::getMemBufferCopy(Text, MainFileName);
+  SourceManager &SM = CI.getSourceManager();
+  SM.overrideFileContents(*MainFile, std::move(Buffer));
+
+  // The original main-file SLocEntry was sized for the unexpanded text.  A
+  // longer expansion would put trailing source locations past that entry and
+  // into the next SLocEntry (usually <built-in>), producing ranges that span
+  // files.  Create a fresh FileID for the same file entry now that its
+  // ContentCache holds the expanded buffer.
+  FileID ExpandedMainFID =
+      SM.createFileID(*MainFile, SourceLocation(), SrcMgr::C_User);
+  if (ExpandedMainFID.isValid())
+    SM.setMainFileID(ExpandedMainFID);
+  return true;
+}
+// @mulle-objc@ emit-c selective macro expansion entry <
+
 // ---------------------------------------------------------------------------
 // Emit OBJC_CLASS_LOADS data structures
 // ---------------------------------------------------------------------------
+// @mulle-objc@ emit-c: protocol list order >
+// The runtime requires protocolids in ascending order and asserts on load.
+std::string RewriteMulleObjC::EmitProtocolList(const ObjCProtocolList &Protos) {
+  if (Protos.empty())
+    return "0";
+
+  std::vector<std::pair<uint32_t, std::string>> Entries;
+  Entries.reserve(Protos.size());
+  for (auto *P : Protos) {
+    std::string Name = P->getNameAsString();
+    Entries.push_back({MulleObjCUniqueIdHashForString(Name), Name});
+  }
+  std::sort(Entries.begin(), Entries.end(),
+            [](const auto &A, const auto &B) {
+              if (A.first != B.first)
+                return A.first < B.first;
+              return A.second < B.second;
+            });
+
+  std::string S;
+  llvm::raw_string_ostream L(S);
+  L << "(struct _mulle_objc_protocollist *) &(struct { unsigned int n_protocols; struct _mulle_objc_protocol protocols["
+    << Entries.size() << "]; }){\n"
+    << "      .n_protocols = " << Entries.size() << ",\n"
+    << "      .protocols   =\n      {\n";
+  for (const auto &E : Entries) {
+    L << "         { .protocolid = (mulle_objc_protocolid_t) 0x";
+    L.write_hex(E.first);
+    L << "U, .name = \"" << E.second << "\" },\n";
+  }
+  L << "      }\n   }";
+  return S;
+}
+// @mulle-objc@ emit-c: protocol list order <
+
+// @mulle-objc@ emit-c: property list order >
+// The runtime binary-searches property lists, so emit them by ascending id.
+std::string RewriteMulleObjC::EmitPropertyList(
+    const SmallVectorImpl<ObjCPropertyDecl *> &Props,
+    const Decl *Container) {
+  if (Props.empty())
+    return "0";
+
+  std::vector<std::pair<uint32_t, ObjCPropertyDecl *>> Entries;
+  Entries.reserve(Props.size());
+  for (auto *PD : Props)
+    Entries.push_back(
+        {MulleObjCUniqueIdHashForString(PD->getNameAsString()), PD});
+  std::sort(Entries.begin(), Entries.end(),
+            [](const auto &A, const auto &B) {
+              if (A.first != B.first)
+                return A.first < B.first;
+              return A.second->getNameAsString() < B.second->getNameAsString();
+            });
+
+  std::string S;
+  llvm::raw_string_ostream L(S);
+  L << "(struct _mulle_objc_propertylist *) &(struct { unsigned int n_properties; struct _mulle_objc_property properties["
+    << Entries.size() << "]; }){\n"
+    << "      .n_properties = " << Entries.size() << ",\n"
+    << "      .properties   =\n      {\n";
+  for (const auto &E : Entries) {
+    ObjCPropertyDecl *PD = E.second;
+    ObjCIvarDecl *IVar = PD->getPropertyIvarDecl();
+    std::string ivarName = IVar ? IVar->getNameAsString()
+                                : "_" + PD->getNameAsString();
+    uint32_t ivarId = MulleObjCUniqueIdHashForString(ivarName);
+    uint32_t getterId =
+        MulleObjCUniqueIdHashForString(PD->getGetterName().getAsString());
+    uint32_t setterId =
+        PD->isReadOnly()
+            ? 0
+            : MulleObjCUniqueIdHashForString(PD->getSetterName().getAsString());
+    std::string sig = Context->getObjCEncodingForPropertyDecl(PD, Container);
+    L << "         { .propertyid = (mulle_objc_propertyid_t) 0x";
+    L.write_hex(E.first);
+    L << "U,\n           .ivarid     = (mulle_objc_ivarid_t) 0x";
+    L.write_hex(ivarId);
+    L << "U,\n           .name       = \"" << PD->getNameAsString() << "\",\n"
+      << "           .signature  = \"" << MulleObjCEscapeCString(sig) << "\",\n"
+      << "           .getter     = (mulle_objc_methodid_t) 0x";
+    L.write_hex(getterId);
+    L << "U,\n           .setter     = (mulle_objc_methodid_t) 0x";
+    L.write_hex(setterId);
+    L << "U" << MulleObjCPropertyBitsInitializer(PD, setterId) << " },\n";
+  }
+  L << "      }\n   }";
+  return S;
+}
+// @mulle-objc@ emit-c: property list order <
+
 std::string RewriteMulleObjC::EmitLoadClassList() {
   if (LoadClasses.empty()) return "";
 
@@ -2680,7 +4148,10 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
           CProps << "   return( *((void **) &v));\n";
         CProps << "}\n\n";
         ExtraCMethods.push_back({GetterSel.getAsString(),
-                                 TypeEnc + "16@0:8", CName, 0x00400000});
+                                 LangOpts.ObjCEncodeNoOffsets
+                                     ? TypeEnc + "@:"
+                                     : TypeEnc + "16@0:8",
+                                 CName, 0x00400000});
       }
 
       if (!PD->isReadOnly() && !D->getClassMethod(PD->getSetterName())) {
@@ -2699,7 +4170,10 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
                << "   return( 0);\n"
                << "}\n\n";
         ExtraCMethods.push_back({SetterSel.getAsString(),
-                                 "v20@0:8" + TypeEnc + "16", CName, 0x01400000});
+                                 LangOpts.ObjCEncodeNoOffsets
+                                     ? "v@:" + TypeEnc
+                                     : "v20@0:8" + TypeEnc + "16",
+                                 CName, 0x01400000});
       }
     }
     // @mulle-objc@ class interface: class property layout and accessors <
@@ -2730,7 +4204,7 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
         L.write_hex(ivarId);
         L << "U,\n"
           << "                           .name      = \"" << ivarName << "\",\n"
-          << "                           .signature = \"" << ivarEnc << "\" },\n"
+          << "                           .signature = \"" << MulleObjCEscapeCString(ivarEnc) << "\" },\n"
           << "           .offset    = " << offset << " },\n";
       }
       L << "      }\n   }";
@@ -2756,7 +4230,7 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
         L.write_hex(IvarId);
         L << "U,\n"
           << "                           .name      = \"" << IvarName << "\",\n"
-          << "                           .signature = \"" << IvarEnc << "\" },\n"
+          << "                           .signature = \"" << MulleObjCEscapeCString(IvarEnc) << "\" },\n"
           << "           .offset    = (int) " << Entry.Offset << " },\n";
       }
       L << "      }\n   }";
@@ -2781,8 +4255,11 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
             TM = TM->getAliasMethod();
           if (TM->isAlias() && TM->getAliasFunction())
             cname = TM->getAliasFunction()->getNameAsString();
-          else if (TM != M)
-            cname = MethodCName(TM, D->getClassInterface());
+          else if (TM != M) {
+            const ObjCInterfaceDecl *TargetClass = TM->getClassInterface();
+            cname = MethodCName(TM, TargetClass ? TargetClass
+                                                : D->getClassInterface());
+          }
           else if (auto *FD = M->getAliasFunction())
             cname = FD->getNameAsString();
         }
@@ -2793,7 +4270,7 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
         EOS << "         { .descriptor = { .methodid  = (mulle_objc_methodid_t) 0x";
         EOS.write_hex(selId);
         EOS << "U,\n"
-            << "                           .signature = \"" << methSig << "\",\n"
+            << "                           .signature = \"" << MulleObjCEscapeCString(methSig) << "\",\n"
             << "                           .name      = \"" << sel << "\",\n"
             << "                           .bits      = 0x";
         EOS.write_hex(MethodBits(M));
@@ -2808,7 +4285,7 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
         EOS << "         { .descriptor = { .methodid  = (mulle_objc_methodid_t) 0x";
         EOS.write_hex(selId);
         EOS << "U,\n"
-            << "                           .signature = \"" << SM.sig << "\",\n"
+            << "                           .signature = \"" << MulleObjCEscapeCString(SM.sig) << "\",\n"
             << "                           .name      = \"" << SM.sel << "\",\n"
             << "                           .bits      = 0x";
         EOS.write_hex(SM.bits);
@@ -2838,22 +4315,7 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
 
     // Helper: emit protocol list as compound literal (or "0")
     auto EmitProtoList = [&]() -> std::string {
-      auto &Protos = ID->getReferencedProtocols();
-      if (Protos.empty()) return "0";
-      std::string S;
-      llvm::raw_string_ostream L(S);
-      L << "(struct _mulle_objc_protocollist *) &(struct { unsigned int n_protocols; struct _mulle_objc_protocol protocols["
-        << Protos.size() << "]; }){\n"
-        << "      .n_protocols = " << Protos.size() << ",\n"
-        << "      .protocols   =\n      {\n";
-      for (auto *P : Protos) {
-        uint32_t pid = MulleObjCUniqueIdHashForString(P->getNameAsString());
-        L << "         { .protocolid = (mulle_objc_protocolid_t) 0x";
-        L.write_hex(pid);
-        L << "U, .name = \"" << P->getNameAsString() << "\" },\n";
-      }
-      L << "      }\n   }";
-      return S;
+      return EmitProtocolList(ID->getReferencedProtocols());
     };
 
     // Helper: emit mixinids array as compound literal (or "0")
@@ -2890,38 +4352,9 @@ std::string RewriteMulleObjC::EmitLoadClassList() {
       for (auto *PD : ID->properties())
         if (PD->isClassProperty() == IsClassProperty)
           Props.push_back(PD);
-      if (Props.empty()) return "0";
-    // @mulle-objc@ class interface: class property list <
-      std::string S;
-      llvm::raw_string_ostream L(S);
-      L << "(struct _mulle_objc_propertylist *) &(struct { unsigned int n_properties; struct _mulle_objc_property properties["
-        << Props.size() << "]; }){\n"
-        << "      .n_properties = " << Props.size() << ",\n"
-        << "      .properties   =\n      {\n";
-      for (auto *PD : Props) {
-        uint32_t propId   = MulleObjCUniqueIdHashForString(PD->getNameAsString());
-        ObjCIvarDecl *IVar = PD->getPropertyIvarDecl();
-        std::string ivarName = IVar ? IVar->getNameAsString() : "_" + PD->getNameAsString();
-        uint32_t ivarId   = MulleObjCUniqueIdHashForString(ivarName);
-        uint32_t getterId = MulleObjCUniqueIdHashForString(PD->getGetterName().getAsString());
-        uint32_t setterId = PD->isReadOnly() ? 0
-            : MulleObjCUniqueIdHashForString(PD->getSetterName().getAsString());
-        std::string sig = Context->getObjCEncodingForPropertyDecl(PD, D);
-        L << "         { .propertyid = (mulle_objc_propertyid_t) 0x";
-        L.write_hex(propId);
-        L << "U,\n           .ivarid     = (mulle_objc_ivarid_t) 0x";
-        L.write_hex(ivarId);
-        L << "U,\n           .name       = \"" << PD->getNameAsString() << "\",\n"
-          << "           .signature  = \"" << sig << "\",\n"
-          << "           .getter     = (mulle_objc_methodid_t) 0x";
-        L.write_hex(getterId);
-        L << "U,\n           .setter     = (mulle_objc_methodid_t) 0x";
-        L.write_hex(setterId);
-        L << "U" << MulleObjCPropertyBitsInitializer(PD, setterId) << " },\n";
-      }
-      L << "      }\n   }";
-      return S;
+      return EmitPropertyList(Props, D);
     };
+    // @mulle-objc@ class interface: class property list <
 
     // @mulle-objc@ class interface: class property accessors >
     OS << ClassPropertyFns;
@@ -3052,8 +4485,11 @@ std::string RewriteMulleObjC::EmitLoadMixinList() {
             TM = TM->getAliasMethod();
           if (TM->isAlias() && TM->getAliasFunction())
             cname = TM->getAliasFunction()->getNameAsString();
-          else if (TM != M)
-            cname = MethodCName(TM, D->getClassInterface());
+          else if (TM != M) {
+            const ObjCInterfaceDecl *TargetClass = TM->getClassInterface();
+            cname = MethodCName(TM, TargetClass ? TargetClass
+                                                : D->getClassInterface());
+          }
           else if (auto *FD = M->getAliasFunction())
             cname = FD->getNameAsString();
         }
@@ -3062,7 +4498,7 @@ std::string RewriteMulleObjC::EmitLoadMixinList() {
         L << "         { .descriptor = { .methodid  = (mulle_objc_methodid_t) 0x";
         L.write_hex(selId);
         L << "U,\n"
-          << "                           .signature = \"" << methSig << "\",\n"
+          << "                           .signature = \"" << MulleObjCEscapeCString(methSig) << "\",\n"
           << "                           .name      = \"" << sel << "\",\n";
         L << "                           .bits      = 0x";
         L.write_hex(MethodBits(M));
@@ -3074,56 +4510,12 @@ std::string RewriteMulleObjC::EmitLoadMixinList() {
     };
 
     auto EmitProtoList = [&]() -> std::string {
-      auto &Protos = ID->getReferencedProtocols();
-      if (Protos.empty()) return "0";
-      std::string S;
-      llvm::raw_string_ostream L(S);
-      L << "(struct _mulle_objc_protocollist *) &(struct { unsigned int n_protocols; struct _mulle_objc_protocol protocols["
-        << Protos.size() << "]; }){\n"
-        << "      .n_protocols = " << Protos.size() << ",\n"
-        << "      .protocols   =\n      {\n";
-      for (auto *P : Protos) {
-        uint32_t pid = MulleObjCUniqueIdHashForString(P->getNameAsString());
-        L << "         { .protocolid = (mulle_objc_protocolid_t) 0x";
-        L.write_hex(pid);
-        L << "U, .name = \"" << P->getNameAsString() << "\" },\n";
-      }
-      L << "      }\n   }";
-      return S;
+      return EmitProtocolList(ID->getReferencedProtocols());
     };
 
     auto EmitPropList = [&]() -> std::string {
       SmallVector<ObjCPropertyDecl *, 8> Props(ID->instance_properties());
-      if (Props.empty()) return "0";
-      std::string S;
-      llvm::raw_string_ostream L(S);
-      L << "(struct _mulle_objc_propertylist *) &(struct { unsigned int n_properties; struct _mulle_objc_property properties["
-        << Props.size() << "]; }){\n"
-        << "      .n_properties = " << Props.size() << ",\n"
-        << "      .properties   =\n      {\n";
-      for (auto *PD : Props) {
-        uint32_t propId   = MulleObjCUniqueIdHashForString(PD->getNameAsString());
-        ObjCIvarDecl *IVar = PD->getPropertyIvarDecl();
-        std::string ivarName = IVar ? IVar->getNameAsString() : "_" + PD->getNameAsString();
-        uint32_t ivarId   = MulleObjCUniqueIdHashForString(ivarName);
-        uint32_t getterId = MulleObjCUniqueIdHashForString(PD->getGetterName().getAsString());
-        uint32_t setterId = PD->isReadOnly() ? 0
-            : MulleObjCUniqueIdHashForString(PD->getSetterName().getAsString());
-        std::string sig = Context->getObjCEncodingForPropertyDecl(PD, D);
-        L << "         { .propertyid = (mulle_objc_propertyid_t) 0x";
-        L.write_hex(propId);
-        L << "U,\n           .ivarid     = (mulle_objc_ivarid_t) 0x";
-        L.write_hex(ivarId);
-        L << "U,\n           .name       = \"" << PD->getNameAsString() << "\",\n"
-          << "           .signature  = \"" << sig << "\",\n"
-          << "           .getter     = (mulle_objc_methodid_t) 0x";
-        L.write_hex(getterId);
-        L << "U,\n           .setter     = (mulle_objc_methodid_t) 0x";
-        L.write_hex(setterId);
-        L << "U" << MulleObjCPropertyBitsInitializer(PD, setterId) << " },\n";
-      }
-      L << "      }\n   }";
-      return S;
+      return EmitPropertyList(Props, D);
     };
 
     // --- loadmixin struct (base fields only) ---
@@ -3223,8 +4615,11 @@ std::string RewriteMulleObjC::EmitLoadCategoryList() {
             TM = TM->getAliasMethod();
           if (TM->isAlias() && TM->getAliasFunction())
             cname = TM->getAliasFunction()->getNameAsString();
-          else if (TM != M)
-            cname = MethodCName(TM, D->getClassInterface());
+          else if (TM != M) {
+            const ObjCInterfaceDecl *TargetClass = TM->getClassInterface();
+            cname = MethodCName(TM, TargetClass ? TargetClass
+                                                : D->getClassInterface());
+          }
           else if (auto *FD = M->getAliasFunction())
             cname = FD->getNameAsString();
         }
@@ -3233,7 +4628,7 @@ std::string RewriteMulleObjC::EmitLoadCategoryList() {
         L << "         { .descriptor = { .methodid  = (mulle_objc_methodid_t) 0x";
         L.write_hex(selId);
         L << "U,\n"
-          << "                           .signature = \"" << methSig << "\",\n"
+          << "                           .signature = \"" << MulleObjCEscapeCString(methSig) << "\",\n"
           << "                           .name      = \"" << sel << "\",\n";
         L << "                           .bits      = 0x";
         L.write_hex(MethodBits(M));
@@ -3248,22 +4643,7 @@ std::string RewriteMulleObjC::EmitLoadCategoryList() {
 
     auto EmitCatProtoList = [&]() -> std::string {
       if (!CatDecl) return "0";
-      auto &Protos = CatDecl->getReferencedProtocols();
-      if (Protos.empty()) return "0";
-      std::string S;
-      llvm::raw_string_ostream L(S);
-      L << "(struct _mulle_objc_protocollist *) &(struct { unsigned int n_protocols; struct _mulle_objc_protocol protocols["
-        << Protos.size() << "]; }){\n"
-        << "      .n_protocols = " << Protos.size() << ",\n"
-        << "      .protocols   =\n      {\n";
-      for (auto *P : Protos) {
-        uint32_t pid = MulleObjCUniqueIdHashForString(P->getNameAsString());
-        L << "         { .protocolid = (mulle_objc_protocolid_t) 0x";
-        L.write_hex(pid);
-        L << "U, .name = \"" << P->getNameAsString() << "\" },\n";
-      }
-      L << "      }\n   }";
-      return S;
+      return EmitProtocolList(CatDecl->getReferencedProtocols());
     };
 
     auto EmitCatMixinIds = [&]() -> std::string {
@@ -3295,36 +4675,7 @@ std::string RewriteMulleObjC::EmitLoadCategoryList() {
     auto EmitCatPropList = [&]() -> std::string {
       if (!CatDecl) return "0";
       SmallVector<ObjCPropertyDecl *, 8> CatProps(CatDecl->instance_properties());
-      if (CatProps.empty()) return "0";
-      std::string S;
-      llvm::raw_string_ostream L(S);
-      L << "(struct _mulle_objc_propertylist *) &(struct { unsigned int n_properties; struct _mulle_objc_property properties["
-        << CatProps.size() << "]; }){\n"
-        << "      .n_properties = " << CatProps.size() << ",\n"
-        << "      .properties   =\n      {\n";
-      for (auto *PD : CatProps) {
-        uint32_t propId  = MulleObjCUniqueIdHashForString(PD->getNameAsString());
-        ObjCIvarDecl *IVar = PD->getPropertyIvarDecl();
-        std::string ivarName = IVar ? IVar->getNameAsString() : "_" + PD->getNameAsString();
-        uint32_t ivarId  = MulleObjCUniqueIdHashForString(ivarName);
-        uint32_t getterId = MulleObjCUniqueIdHashForString(PD->getGetterName().getAsString());
-        uint32_t setterId = PD->isReadOnly() ? 0
-            : MulleObjCUniqueIdHashForString(PD->getSetterName().getAsString());
-        std::string sig = Context->getObjCEncodingForPropertyDecl(PD, D);
-        L << "         { .propertyid = (mulle_objc_propertyid_t) 0x";
-        L.write_hex(propId);
-        L << "U,\n           .ivarid     = (mulle_objc_ivarid_t) 0x";
-        L.write_hex(ivarId);
-        L << "U,\n           .name       = \"" << PD->getNameAsString() << "\",\n"
-          << "           .signature  = \"" << sig << "\",\n"
-          << "           .getter     = (mulle_objc_methodid_t) 0x";
-        L.write_hex(getterId);
-        L << "U,\n           .setter     = (mulle_objc_methodid_t) 0x";
-        L.write_hex(setterId);
-        L << "U" << MulleObjCPropertyBitsInitializer(PD, setterId) << " },\n";
-      }
-      L << "      }\n   }";
-      return S;
+      return EmitPropertyList(CatProps, D);
     };
 
     OS << "static struct _mulle_objc_loadcategory " << VarBase

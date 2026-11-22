@@ -4486,8 +4486,6 @@ static void RenderObjCOptions(const ToolChain &TC, const Driver &D,
       CmdArgs.push_back("-fobjc-encode-no-offsets");
   if (Args.hasArg(options::OPT_mulle_objc_portable_call))
       CmdArgs.push_back("--mulle-objc-portable-call");
-  if (Args.hasArg(options::OPT_mulle_objc_no_runtime_header))
-      CmdArgs.push_back("--mulle-objc-no-runtime-header");
   // @mulle-objc@ forward --mulle-objc-emit-deps to cc1 <
   // @mulle-objc@ arguments <
 

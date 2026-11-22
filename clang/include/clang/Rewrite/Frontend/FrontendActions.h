@@ -64,6 +64,7 @@ protected:
 
 class RewriteMulleObjCAction : public ASTFrontendAction {
 protected:
+  bool BeginSourceFileAction(CompilerInstance &CI) override;
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI,
                                                  StringRef InFile) override;
 };

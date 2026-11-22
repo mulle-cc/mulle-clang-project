@@ -4288,8 +4288,6 @@ bool CompilerInvocation::ParseLangArgs(LangOptions &Opts, ArgList &Args,
        Opts.ObjCEncodeNoOffsets = 1;
     if (Args.hasArg(OPT_mulle_objc_portable_call))
        Opts.ObjCPortableCall = 1;
-    if (Args.hasArg(OPT_mulle_objc_no_runtime_header))
-       Opts.ObjCNoRuntimeHeader = 1;
     // @mulle-objc@: handle AAM and TPS and TAO options <
 
     if (Args.hasArg(OPT_fobjc_gc_only))
