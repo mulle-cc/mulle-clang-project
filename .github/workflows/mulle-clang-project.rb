@@ -2,7 +2,7 @@ class MulleClangProject < Formula
   desc "Objective-C compiler for the mulle-kybernetik runtime"
   homepage "https://github.com/mulle-cc/mulle-clang-project"
   license "BSD-3-Clause"
-  version "22.1.8.8"
+  version "23.1.3.2"
 #  revision 1
   head "https://github.com/mulle-cc/mulle-clang-project.git", branch: "mulle/17.0.6"
 
@@ -30,11 +30,11 @@ class MulleClangProject < Formula
 #    3. Run shasum over it `shasum -a 256 -b 22.1.8.7.tar.gz`
 #    4. Remove bottle urls
 #
-  url "https://github.com/mulle-cc/mulle-clang-project/archive/refs/tags/22.1.8.8.tar.gz"
-  sha256 "6fa3e37ba629f2e6fca03781943cbaf1bb7af03e8a08a55e46d1f2e5a09b6c75"
+  url "https://github.com/mulle-cc/mulle-clang-project/releases/download/23.1.3.2/mulle-clang-project-23.1.3.2.tar.gz"
+  sha256 "1d12cd588e972141c0ff9d0e7573cb58421798b7ce587263be1b4badeceb3ec1"
 
   def vendor
-    "mulle-clang 22.1.8.8 (runtime-load-version: 21)"
+    "mulle-clang 23.1.3.2 (runtime-load-version: 21)"
   end
 
 #
