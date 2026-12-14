@@ -6106,6 +6106,15 @@ static bool checkVAStartIsInVariadicFunction(Sema &S, Expr *Fn,
     IsVariadic = FD->isVariadic();
     Params = FD->parameters();
   } else if (auto *MD = dyn_cast<ObjCMethodDecl>(Caller)) {
+    // @mulle-objc@ MetaABI: implementations are not C variadic >
+    // The varargs live in `*_param` and are read with mulle_vararg_*,
+    // so `va_start` would read the target's varargs area instead.
+    if (MD->isVariadic() &&
+        S.getLangOpts().ObjCRuntime.hasMulleMetaABI()) {
+      S.Diag(Fn->getBeginLoc(), diag::err_va_start_in_mulle_metabi_method);
+      return true;
+    }
+    // @mulle-objc@ MetaABI: implementations are not C variadic <
     IsVariadic = MD->isVariadic();
     // FIXME: This isn't correct for methods (results in bogus warning).
     Params = MD->parameters();

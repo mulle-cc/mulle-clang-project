@@ -5933,6 +5933,21 @@ ExpectedDecl ASTNodeImporter::VisitObjCInterfaceDecl(ObjCInterfaceDecl *D) {
     if (Error Err = ImportDefinition(D, ToIface))
       return std::move(Err);
 
+  // @mulle-objc@ class interface: class-side ObjCInterfaceDecl >
+  ToIface->setIsClassInterface(D->isClassInterface());
+  if (ObjCInterfaceDecl *FromInstance = D->getInstanceInterfaceDecl()) {
+    Expected<ObjCInterfaceDecl *> ToInstanceOrErr = import(FromInstance);
+    if (!ToInstanceOrErr)
+      return ToInstanceOrErr.takeError();
+    ToIface->setInstanceInterfaceDecl(*ToInstanceOrErr);
+  }
+  if (ObjCInterfaceDecl *FromClass = D->getClassInterfaceDecl()) {
+    Expected<ObjCInterfaceDecl *> ToClassOrErr = import(FromClass);
+    if (!ToClassOrErr)
+      return ToClassOrErr.takeError();
+    ToIface->setClassInterfaceDecl(*ToClassOrErr);
+  }
+  // @mulle-objc@ class interface: class-side ObjCInterfaceDecl <
   return ToIface;
 }
 
@@ -6132,6 +6147,21 @@ ExpectedDecl ASTNodeImporter::VisitObjCPropertyDecl(ObjCPropertyDecl *D) {
   ToProperty->setSetterName(ToSetterName, ToSetterNameLoc);
   ToProperty->setGetterMethodDecl(ToGetterMethodDecl);
   ToProperty->setSetterMethodDecl(ToSetterMethodDecl);
+  // @mulle-objc@ new property attributes container >
+  auto ToAdderName = importChecked(Err, D->getAdderName());
+  auto ToRemoverName = importChecked(Err, D->getRemoverName());
+  auto ToAdderNameLoc = importChecked(Err, D->getAdderNameLoc());
+  auto ToRemoverNameLoc = importChecked(Err, D->getRemoverNameLoc());
+  auto ToAdderMethodDecl = importChecked(Err, D->getAdderMethodDecl());
+  auto ToRemoverMethodDecl = importChecked(Err, D->getRemoverMethodDecl());
+  if (Err)
+    return std::move(Err);
+
+  ToProperty->setAdderName(ToAdderName, ToAdderNameLoc);
+  ToProperty->setRemoverName(ToRemoverName, ToRemoverNameLoc);
+  ToProperty->setAdderMethodDecl(ToAdderMethodDecl);
+  ToProperty->setRemoverMethodDecl(ToRemoverMethodDecl);
+  // @mulle-objc@ new property attributes container <
   ToProperty->setPropertyIvarDecl(ToPropertyIvarDecl);
   return ToProperty;
 }

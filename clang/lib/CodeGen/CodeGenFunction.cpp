@@ -1210,6 +1210,19 @@ void CodeGenFunction::StartFunction(GlobalDecl GD, QualType RetTy,
       !CGM.getDiags().isIgnored(diag::warn_fe_backend_frame_larger_than, Loc))
     Fn->addFnAttr("warn-stack-size",
                   std::to_string(CGM.getCodeGenOpts().WarnStackSize));
+  // @mulle-objc@ MetaABI: change return type of method to "void *" always (if not void) >
+  // it would be nicer to place this into the `else in the
+  // code jungle below, but the reindentation scares me
+
+  if( CGM.getLangOpts().ObjCRuntime.hasMulleMetaABI())
+  {
+     if( dyn_cast_or_null< ObjCMethodDecl>( CurCodeDecl))
+     {
+        if( ! RetTy->isVoidType())
+           RetTy = CGM.getContext().VoidPtrTy;
+     }
+  }
+  // @mulle-objc@ MetaABI: change return type of method to "void *" always (if not void) <
 
   if (RetTy->isVoidType()) {
     // Void type; nothing to return.
@@ -1249,6 +1262,20 @@ void CodeGenFunction::StartFunction(GlobalDecl GD, QualType RetTy,
                           CGM.getNaturalTypeAlignment(RetTy), KnownNonNull);
   } else {
     ReturnValue = CreateIRTempWithoutCast(RetTy, "retval");
+
+    // @mulle-objc@ MetaABI: void method returns null through the ptr slot >
+    // All implementations share the runtime's `void *(void *, methodid,
+    // void *)` type.  A `void` method has no return statement storing a
+    // value, so pre-initialize the return slot to null.
+    if (CGM.getLangOpts().ObjCRuntime.hasMulleMetaABI() &&
+        RetTy->isVoidPointerType()) {
+      if (const auto *MD = dyn_cast_or_null<ObjCMethodDecl>(CurCodeDecl))
+        if (MD->getReturnType()->isVoidType())
+          Builder.CreateStore(
+              llvm::Constant::getNullValue(ReturnValue.getElementType()),
+              ReturnValue);
+    }
+    // @mulle-objc@ MetaABI: void method returns null through the ptr slot <
 
     // Tell the epilog emitter to autorelease the result.  We do this
     // now so that various specialized functions can suppress it

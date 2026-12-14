@@ -113,6 +113,15 @@ void PragmaNamespace::HandlePragma(Preprocessor &PP,
                                           : StringRef(),
                   /*IgnoreNull=*/false);
   if (!Handler) {
+    // @mulle-objc@ Accept the emit-c macro region markers silently in every
+    // compilation mode.  They only carry meaning for --mulle-objc-emit-c,
+    // which installs real handlers above and therefore never reaches here.
+    if (this->getName().empty() && Tok.is(tok::identifier)) {
+      StringRef Name = Tok.getIdentifierInfo()->getName();
+      if (Name == "mulle_objc_macro_push" ||
+          Name == "mulle_objc_macro_pop")
+        return;
+    }
     PP.Diag(Tok, diag::warn_pragma_ignored);
     return;
   }
