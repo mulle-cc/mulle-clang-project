@@ -20,8 +20,9 @@ selected directory (`MULLE_CLANG_DIR`); no copy happens here.
    ```
    This replaces version strings in `BUILD-AND-TEST.md`, the outer
    `migrate-to-next-release`, and the `VERSION` default in all cmake scripts.
-   The mulle-clang version is `<llvm-version>.<mulle-patch>`; the mulle patch
-   component (4th number) stays the same unless mulle features were added.
+   The mulle-clang version is `<llvm-version>.<mulle-patch>`. The mulle patch
+   component (4th number) **resets to `0` on every llvm upgrade**; it is only
+   incremented by mulle patch/feature releases on the same llvm baseline.
 
 3. Delete the stale build directory (it references old paths) and reconfigure:
    ```bash

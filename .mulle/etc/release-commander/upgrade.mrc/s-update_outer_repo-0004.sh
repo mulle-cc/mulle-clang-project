@@ -16,7 +16,7 @@ for f in "BUILD-AND-TEST.md" "migrate-to-next-release"; do
 done
 
 # 2. Cmake scripts: VERSION="${VERSION:-<llvm-version>.<mulle-patch>}"
-# The mulle patch (4th component) stays the same, only llvm version changes.
+# The mulle patch (4th component) resets to 0 on a new llvm baseline.
 for f in \
    mulle-clang-project/clang/bin/cmake-ninja.linux \
    mulle-clang-project/clang/bin/cmake-ninja.darwin \
@@ -26,6 +26,7 @@ for f in \
    mulle-clang-project/clang/bin/cmake-distribution-ninja.linux
 do
    [ -f "$f" ] && sed -i "s/${OLD_VERSION}/${NEW_VERSION}/g" "$f"
+   [ -f "$f" ] && sed -i -E "s/(VERSION:-${NEW_VERSION//./\\.})\.[0-9]+/\1.0/" "$f"
 done
 
 echo "Updated version strings: ${OLD_VERSION} → ${NEW_VERSION}"
