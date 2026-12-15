@@ -7,31 +7,36 @@ name: macOS bottle
 # AUTHORED by mulle-clang-project-bottle-ci.mrc. Edit the template in the bundle
 # and re-run the MRC; do not hand-edit the copy in the repo.
 #
-# EXECUTION SHAPE (one dispatch → four bottles, canary-first):
-#   1. canary-select : runs on GitHub's `macos-latest` ONLY to detect which OS
-#                      `macos-latest` currently is, maps it to a codename, and
-#                      resolves the matching Namespace runner. If there is no
-#                      matching namespace-profile-macos-arm-<codename>, it HARD
-#                      FAILS — intervention time: create the namespace runner.
-#                      (No building here; macos-latest is too weak for clang.)
-#   2. canary        : builds+uploads on the Namespace runner for the detected
-#                      OS. Proves the whole path on ONE powerful runner first.
-#   3. fanout        : the OTHER macOS versions build in parallel, after canary
-#                      is green. fail-fast:false so a beta flake can't kill peers.
+# EXECUTION SHAPE (one dispatch → one bottle per codename, canary-first):
+#   1. prepare : ubuntu-latest, seconds. Reads .github/macos-images.json (the
+#                support matrix: codename -> Namespace runner label) and emits
+#                the canary runner and the fanout matrix.
+#   2. canary  : builds+uploads the configured canary codename on its Namespace
+#                runner. Proves the whole path on ONE powerful runner first.
+#   3. fanout  : the OTHER macOS versions build in parallel, after canary is
+#                green. fail-fast:false so a beta flake can't kill peers.
+#
+# WHY NO macos-latest DETECTION: this workflow used to resolve the canary from
+# GitHub's hosted `macos-latest` runner. GitHub's macOS arm64 hosted pool is
+# capacity-starved: jobs sit queued and are cancelled after ~15 minutes without
+# ever acquiring a runner (this blocked the 23.1.3.2 bottles on 2026-12-08, three
+# dispatches in a row, while Namespace itself was healthy). The release path now
+# touches no GitHub-hosted macOS runner at all. The "did a new macOS ship?" audit
+# is a separate, free, non-blocking workflow: .github/workflows/macos-image-audit.yml
 #
 # PRE-RELEASE SAFE: builds from an IN-REPO staged formula via a FAKED LOCAL TAP
 # (brew tap-new). The public mulle-kybernetik/software tap is never tapped or
 # published here, so users are not hoisted onto the new compiler.
 #
 # IDEMPOTENT / COST-AWARE: each build job first checks whether its bottle already
-# exists on the release and SKIPS the ~1h build if so (no error). One dispatch
-# builds the four; a re-dispatch only fills the MISSING ones. force=true rebuilds.
+# exists on the release and SKIPS the ~1h build if so (no error). A re-dispatch
+# only fills the MISSING ones. force=true rebuilds.
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build the bottle for (e.g. 22.1.8.7)"
+        description: "Release tag to build the bottle for (e.g. 23.1.3.2)"
         required: true
         type: string
       force:
@@ -48,81 +53,79 @@ env:
   FORMULA_NAME: "mulle-clang-project"
   FORMULA_IN_REPO: ".github/workflows/mulle-clang-project.rb"
   GITHUB_REPO: "mulle-cc/mulle-clang-project"
-  # All macOS versions we build, and their Namespace runner profiles.
-  # Used by fanout; canary is chosen dynamically from macos-latest.
-  ALL_CODENAMES: "sonoma sequoia tahoe golden-gate"
+  # Support matrix (canary + codename/runner pairs). One file, shared with the
+  # audit workflow, so the codename list cannot drift between the two.
+  IMAGES_IN_REPO: ".github/macos-images.json"
 
 jobs:
   # ----------------------------------------------------------------------------
-  # canary-select — detect what `macos-latest` is RIGHT NOW and map to a runner.
-  # Runs on macos-latest purely to read the OS version (cheap; no build).
+  # prepare — derive canary + fanout from the in-repo support matrix.
+  # Runs on ubuntu-latest: cheap, free on a public repo, and independent of
+  # GitHub's macOS hosted-runner capacity.
   # ----------------------------------------------------------------------------
-  canary-select:
-    runs-on: macos-latest
+  prepare:
+    runs-on: ubuntu-latest
     outputs:
-      codename: ${{ steps.detect.outputs.codename }}
-      runner: ${{ steps.detect.outputs.runner }}
-      others: ${{ steps.detect.outputs.others }}
+      canary_codename: ${{ steps.plan.outputs.canary_codename }}
+      canary_runner: ${{ steps.plan.outputs.canary_runner }}
+      fanout: ${{ steps.plan.outputs.fanout }}
     steps:
-      - name: Detect macos-latest OS and resolve namespace runner
-        id: detect
+      - name: Check out repo (support matrix + staged formula)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - name: Derive canary and fanout from the support matrix
+        id: plan
         run: |
           set -euo pipefail
-          major="$( sw_vers -productVersion | cut -d. -f1 )"
-          echo "macos-latest productVersion: $( sw_vers -productVersion ) (major=${major})"
+          f="${IMAGES_IN_REPO}"
+          test -f "$f" || { echo "::error::$f not found on ${{ github.ref_name }}"; exit 1; }
 
-          # OS major -> Homebrew codename. Update when a new macOS goes GA.
-          case "${major}" in
-            14) codename="sonoma" ;;
-            15) codename="sequoia" ;;
-            26) codename="tahoe" ;;
-            *)
-              echo "::error::macos-latest is macOS major ${major}, which has no codename mapping. INTERVENTION NEEDED: add the mapping and create a namespace-profile-macos-arm-<codename> runner." >&2
-              exit 1
-              ;;
-          esac
-          echo "detected codename: ${codename}"
+          canary="$( jq -r '.canary // empty' "$f" )"
+          [ -n "${canary}" ] || { echo "::error::$f has no .canary"; exit 1; }
 
-          # Must have a matching namespace runner profile among ALL_CODENAMES.
-          match=0
-          for c in ${ALL_CODENAMES}; do [ "${c}" = "${codename}" ] && match=1; done
-          if [ "${match}" != "1" ]; then
-            echo "::error::No namespace runner for '${codename}' (not in ALL_CODENAMES='${ALL_CODENAMES}'). INTERVENTION NEEDED: create namespace-profile-macos-arm-${codename}." >&2
-            exit 1
-          fi
+          canary_codename="$( jq -r --arg c "${canary}" '.images[] | select(.codename == $c) | .codename' "$f" )"
+          canary_runner="$(   jq -r --arg c "${canary}" '.images[] | select(.codename == $c) | .runner'   "$f" )"
+          [ -n "${canary_codename}" ] || { echo "::error::canary '${canary}' is not in .images[]"; exit 1; }
+          [ -n "${canary_runner}" ]   || { echo "::error::canary '${canary}' has no .runner"; exit 1; }
 
-          runner="namespace-profile-macos-arm-${codename}"
+          count="$( jq -r '.images | length' "$f" )"
+          [ "${count}" -ge 2 ] || { echo "::error::$f lists ${count} image(s); need at least 2 (canary + fanout)"; exit 1; }
 
-          # Compute the OTHER codenames (fanout) as a JSON matrix.
-          others_json=""
-          for c in ${ALL_CODENAMES}; do
-            [ "${c}" = "${codename}" ] && continue
-            others_json="${others_json}{\"codename\":\"${c}\",\"runner\":\"namespace-profile-macos-arm-${c}\"},"
-          done
-          others="{\"include\":[${others_json%,}]}"
+          fanout="$( jq -c --arg c "${canary}" \
+                     '{include: [.images[] | select(.codename != $c) | {codename, runner}]}' "$f" )"
 
-          echo "canary runner: ${runner}"
-          echo "fanout matrix: ${others}"
-          echo "codename=${codename}" >> "${GITHUB_OUTPUT}"
-          echo "runner=${runner}"     >> "${GITHUB_OUTPUT}"
-          echo "others=${others}"     >> "${GITHUB_OUTPUT}"
+          echo "canary: ${canary_codename} -> ${canary_runner}"
+          echo "fanout: ${fanout}"
+
+          {
+            echo "### Bottle plan"
+            echo "- canary: \`${canary_codename}\` on \`${canary_runner}\`"
+            echo "- fanout: $( jq -r --arg c "${canary}" '[.images[] | select(.codename != $c) | .codename] | join(", ")' "$f" )"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          {
+            echo "canary_codename=${canary_codename}"
+            echo "canary_runner=${canary_runner}"
+            echo "fanout=${fanout}"
+          } >> "${GITHUB_OUTPUT}"
 
   # ----------------------------------------------------------------------------
-  # canary — build+upload the detected OS on its Namespace runner (prove path).
+  # canary — build+upload the canary codename on its Namespace runner.
   # ----------------------------------------------------------------------------
   canary:
-    needs: canary-select
-    runs-on: ${{ needs.canary-select.outputs.runner }}
+    needs: prepare
+    runs-on: ${{ needs.prepare.outputs.canary_runner }}
     steps:
       - name: Check out repo (staged formula + build script)
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref_name }}
-      - name: Build and upload bottle (${{ needs.canary-select.outputs.codename }})
+      - name: Build and upload bottle (${{ needs.prepare.outputs.canary_codename }})
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-          CODENAME: ${{ needs.canary-select.outputs.codename }}
+          CODENAME: ${{ needs.prepare.outputs.canary_codename }}
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
@@ -134,10 +137,10 @@ jobs:
   # fanout — the OTHER macOS versions, in parallel, only after canary is green.
   # ----------------------------------------------------------------------------
   fanout:
-    needs: [canary-select, canary]
+    needs: [prepare, canary]
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.canary-select.outputs.others) }}
+      matrix: ${{ fromJSON(needs.prepare.outputs.fanout) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Check out repo (staged formula + build script)

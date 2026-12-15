@@ -1,0 +1,32 @@
+{
+  "canary": "sequoia",
+  "_comment": [
+    "Support matrix for macOS bottles. Source of truth for bottle.yml and macos-image-audit.yml.",
+    "runner: the Namespace GitHub runner label to schedule the build on.",
+    "github_major: the stable macOS major version this codename corresponds to on",
+    "  GitHub's hosted images; used only by the audit to notice when macos-latest moves.",
+    "  Leave it out for a beta codename whose release version is not stable yet.",
+    "canary: the codename built alone first, as a cost gate before the fanout."
+  ],
+  "images": [
+    {
+      "codename": "sonoma",
+      "runner": "namespace-profile-macos-arm-sonoma",
+      "github_major": 14
+    },
+    {
+      "codename": "sequoia",
+      "runner": "namespace-profile-macos-arm-sequoia",
+      "github_major": 15
+    },
+    {
+      "codename": "tahoe",
+      "runner": "namespace-profile-macos-arm-tahoe",
+      "github_major": 26
+    },
+    {
+      "codename": "golden-gate",
+      "runner": "namespace-profile-macos-arm-golden-gate"
+    }
+  ]
+}

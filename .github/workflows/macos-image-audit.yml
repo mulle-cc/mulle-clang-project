@@ -1,0 +1,134 @@
+name: macOS image audit
+
+# Weekly, non-blocking inventory check — NOT part of the release path.
+#
+# GitHub's hosted `macos-latest` label moves to a new macOS version periodically.
+# When it does, the codename we build bottles for may need a new Namespace runner
+# profile plus an entry in .github/macos-images.json. This workflow notices that
+# for free, on ubuntu-latest, with no macOS runner anywhere: it reads GitHub's
+# own runner-images table (which maps `macos-latest` to an OS) and compares it to
+# the support matrix.
+#
+# It never fails a release. If upstream is unreachable it fails here, loudly and
+# harmlessly; next week it runs again. Findings are stored as a GitHub issue
+# (label ci/macos-image, idempotent title), so the issue tracker is the record
+# and closing it is the acknowledgement.
+#
+# AUTHORED by mulle-clang-project-bottle-ci.mrc. Edit the bundle, not the copy.
+
+on:
+  schedule:
+    # Mondays 06:17 UTC
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  GITHUB_REPO: "mulle-cc/mulle-clang-project"
+  IMAGES_IN_REPO: ".github/macos-images.json"
+  ISSUE_LABEL: "ci/macos-image"
+  UPSTREAM: "https://raw.githubusercontent.com/actions/runner-images/main/README.md"
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repo (support matrix)
+        uses: actions/checkout@v4
+
+      - name: Compare macos-latest with the support matrix
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          upstream="$( mktemp )"
+          curl -fsSL "${UPSTREAM}" > "${upstream}"
+
+          # The runner-images table maps the `macos-latest` alias to an OS, e.g.
+          #   | macOS 26 Arm64 | arm64 | `macos-latest`, `macos-26` or `...` |
+          # The x64 row uses `macos-latest-large`, so matching the exact
+          # backticked token keeps us on the arm64 row.
+          row="$( grep -F -- '`macos-latest`' "${upstream}" | head -n 1 || true )"
+          if [ -z "${row}" ]
+          then
+             echo "::error::could not find a \`macos-latest\` row in ${UPSTREAM}"
+             exit 1
+          fi
+          row_clean="$( printf '%s\n' "${row}" | tr -s ' ' | sed 's/^ *//' )"
+
+          major="$( printf '%s\n' "${row}" | grep -oE 'macOS [0-9]+' | head -n 1 | awk '{print $2}' )"
+          if [ -z "${major}" ]
+          then
+             echo "::error::could not parse an OS major from: ${row_clean}"
+             exit 1
+          fi
+          echo "macos-latest -> macOS ${major}"
+
+          matrix="$( jq -r '[.images[].codename] | join(", ")' "${IMAGES_IN_REPO}" )"
+          covered="$( jq -r --argjson m "${major}" \
+                       '[.images[] | select(.github_major == $m) | .codename] | join(", ")' \
+                       "${IMAGES_IN_REPO}" )"
+
+          {
+            echo "### macOS image audit"
+            echo "- upstream row: \`${row_clean}\`"
+            echo "- macos-latest is **macOS ${major}**"
+            echo "- covered by: ${covered:-none}"
+            echo "- support matrix: ${matrix}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "support matrix: ${matrix}"
+          if [ -n "${covered}" ]
+          then
+             echo "macOS ${major} is covered by: ${covered} — nothing to do"
+             exit 0
+          fi
+
+          title="macos-latest is now macOS ${major} — add a bottle codename"
+
+          gh label create "${ISSUE_LABEL}" --repo "${GITHUB_REPO}" --force \
+             --description "macOS runner image inventory needs attention" \
+             >/dev/null 2>&1 || true
+
+          if gh issue list --repo "${GITHUB_REPO}" --label "${ISSUE_LABEL}" \
+                --state open --json title --jq '.[].title' \
+             | grep -qxF "${title}"
+          then
+             echo "issue already open: ${title}"
+             exit 0
+          fi
+
+          body="$( cat <<EOF
+          GitHub's \`macos-latest\` label now maps to **macOS ${major}**, and no
+          codename in \`.github/macos-images.json\` claims that version.
+
+          Upstream row (\`actions/runner-images\`, arm64):
+
+          \`\`\`
+          ${row_clean}
+          \`\`\`
+
+          Current support matrix: \`${matrix}\`
+
+          To resolve:
+
+          1. Confirm the matching Namespace runner profile exists:
+             \`nsc github profile list -o json\`
+          2. Add an entry to \`.github/macos-images.json\` (codename, runner,
+             github_major), or set \`github_major\` on an existing entry if this
+             version is already covered under a different codename.
+          3. Re-run the bottle-ci MRC install task so the workflow and matrix are
+             pushed.
+          4. Close this issue.
+
+          If the version is still in beta, leave it out of the matrix on purpose;
+          this check runs again weekly and will remind you once it goes stable.
+          EOF
+          )"
+
+          gh issue create --repo "${GITHUB_REPO}" --label "${ISSUE_LABEL}" \
+             --title "${title}" --body "${body}"
