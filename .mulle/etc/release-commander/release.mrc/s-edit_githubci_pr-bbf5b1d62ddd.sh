@@ -81,3 +81,19 @@ do
       echo "No yml changes in ${repo}, skipping"
    fi
 done
+
+# ---------------------------------------------------------------------------
+# record the new github-ci tag for the dependent release bundles
+# ---------------------------------------------------------------------------
+# mulle-objc.mrc's "Pin mulle-cc/github-ci to the release compiler" step reads
+# GITHUB_CI_VERSION from db.json and hard-fails unless v${GITHUB_CI_VERSION}
+# installs MULLE_CLANG_PROJECT_TAG. The compiler release is what publishes that
+# tag, so it is also what records the number.
+for db in "${MULLE_OBJC_RELEASE_DIR}/mulle-objc-setup.mrc/db.json" \
+          "${MULLE_OBJC_RELEASE_DIR}/mulle-objc.mrc/db.json"
+do
+   [ -f "${db}" ] || continue
+   jq --argjson v "${NEXT_NUM}" '.environmentVariables.GITHUB_CI_VERSION = $v' \
+      "${db}" > "${db}.tmp" && mv "${db}.tmp" "${db}"
+   echo "recorded GITHUB_CI_VERSION=${NEXT_NUM} in ${db}"
+done

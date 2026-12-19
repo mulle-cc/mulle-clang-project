@@ -3708,7 +3708,7 @@ CodeGen::RValue CGObjCMulleRuntime::GenerateMessageSend(CodeGen::CodeGenFunction
 
    Fn            = 0;
    TmpResultType = ResultType;
-   nArgs         = CallArgs.size();
+   nArgs         = Sel.getNumArgs();
 
    if( ! nArgs)
    {
