@@ -8,9 +8,9 @@
       "principalTool": "",
       "status": "done",
       "skillLevel": "Low",
-      "certHash": "1ebdac7b725d79e1",
-      "certTimestamp": "2026-12-15T18:46:44+01:00",
-      "logFilename": "l-figure_out_versi-a1b2c3d4e5f6-2026-12-15T18-46-05.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     },
     {
       "title": "Push branch to mulle and GitHub",
@@ -20,9 +20,9 @@
       "principalTool": "",
       "status": "done",
       "skillLevel": "Low",
-      "certHash": "775f3423feffe5f3",
-      "certTimestamp": "2026-12-15T18:47:14+00:00",
-      "logFilename": "l-push_branch_to_m-1a2b3c4d5e6f-2026-12-15T18-47-14.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     },
     {
       "title": "Release mulle-clang compiler",
@@ -33,9 +33,9 @@
       "status": "done",
       "skillLevel": "Low",
       "backgroundColor": "#FFCF9F",
-      "certHash": "38b417405f2462e5",
-      "certTimestamp": "2026-12-15T18:48:25+01:00",
-      "logFilename": "l-release_mulleclang_compil-d519668af8fa-2026-12-15T18-48-15.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     },
     {
       "title": "Create a debian VM if needed",
@@ -54,9 +54,9 @@
       "principalTool": "gh",
       "status": "done",
       "skillLevel": "Medium",
-      "certHash": "f2646f32430d0e3e",
-      "certTimestamp": "2026-12-15T18:54:29+01:00",
-      "logFilename": "l-attach_stable_so-ssa000000001-2026-12-15T18-49-14.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     },
     {
       "title": "Prepare mulle-clang-cpack and commit",
@@ -66,9 +66,9 @@
       "principalTool": "",
       "status": "done",
       "skillLevel": "Low",
-      "certHash": "fe013fc512f45586",
-      "certTimestamp": "2026-12-15T18:57:33+01:00",
-      "logFilename": "l-prepare_mullecla-8708711f3369-2026-12-15T18-55-22.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     },
     {
       "title": "Build Debian and Ubuntu debs via GitHub Actions",
@@ -78,9 +78,9 @@
       "principalTool": "",
       "status": "done",
       "skillLevel": "Low",
-      "certHash": "7f3a9c2e5b1d4a86",
-      "certTimestamp": "2026-12-15T21:42:00+00:00",
-      "logFilename": "l-build_debian_and-f66cc8f0570b-2026-12-15T21-41-55.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     },
     {
       "title": "Stage 22.1.8.8 formula into release branch for CI bottles",
@@ -90,9 +90,9 @@
       "principalTool": "",
       "status": "done",
       "skillLevel": "Low",
-      "certHash": "369dde78d6e3a95e",
-      "certTimestamp": "2026-12-15T22:43:35+01:00",
-      "logFilename": "l-stage_22188_form-a356163a177b-2026-12-15T22-42-34.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     },
     {
       "title": "Build macOS bottles via GitHub Actions",
@@ -102,9 +102,9 @@
       "principalTool": "",
       "status": "done",
       "skillLevel": "Low",
-      "certHash": "e8c0b5a381510626",
-      "certTimestamp": "2026-12-15T23:40:41+01:00",
-      "logFilename": "l-build_macos_bott-bb720d437457-2026-12-15T23-39-57.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     },
     {
       "title": "Write GitHub release notes",
@@ -114,9 +114,9 @@
       "principalTool": "gh",
       "status": "done",
       "skillLevel": "Low",
-      "certHash": "a18e7e70b576dfe6",
-      "certTimestamp": "2026-12-15T23:41:34+01:00",
-      "logFilename": "l-write_github_rel-8f4a9c2be7d1-2026-12-15T23-41-04.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     },
     {
       "title": "Brew the bottle (macos)",
@@ -144,9 +144,9 @@
       "principalTool": "gh",
       "status": "done",
       "skillLevel": "Low",
-      "certHash": "89f65c37de292dce",
-      "certTimestamp": "2026-12-15T23:59:51+01:00",
-      "logFilename": "l-finalize_and_pro-e7c1a9b42f3d-2026-12-15T23-56-24.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     },
     {
       "title": "Edit github-ci project with mulle-clang URL",
@@ -156,9 +156,9 @@
       "principalTool": "",
       "status": "done",
       "skillLevel": "Low",
-      "certHash": "a7c3f0d9e2b1486c",
-      "certTimestamp": "2026-12-16T00:05:00+01:00",
-      "logFilename": "l-edit_githubci_pr-bbf5b1d62ddd-2026-12-16T00-02-33.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     },
     {
       "title": "Update mulle-clang-mingw version and commit",
@@ -168,9 +168,9 @@
       "principalTool": "",
       "status": "done",
       "skillLevel": "Low",
-      "certHash": "3c4f6f4b306745ba",
-      "certTimestamp": "2026-12-15T23:06:08Z",
-      "logFilename": "l-update_mulleclan-c7d3e2f1a8b9-2026-12-16T00-04-35.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     },
     {
       "title": "Update README.md version info",
@@ -180,13 +180,13 @@
       "principalTool": "",
       "status": "done",
       "skillLevel": "Low",
-      "certHash": "951695d9b90564b7",
-      "certTimestamp": "2026-12-16T00:08:18+00:00",
-      "logFilename": "l-update_readmemd-8fc927dbde3c-2026-12-16T00-08-18.log"
+      "certHash": null,
+      "certTimestamp": null,
+      "logFilename": null
     }
   ],
   "environmentVariables": {
-    "MULLE_CLANG_PROJECT_TAG": "23.1.7.0",
+    "MULLE_CLANG_PROJECT_TAG": "23.1.7.1",
     "MULLE_CLANG_BRANCH": "mulle/23.1.7",
     "MULLE_RELEASE_TAG": "0.40.0",
     "MULLE_OBJC_RUNTIME_MIN_VERSION": "0.30",

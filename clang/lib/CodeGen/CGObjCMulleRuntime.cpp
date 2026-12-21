@@ -5055,7 +5055,12 @@ bool CGObjCMulleRuntime::OptimizeReuseParam( CodeGenFunction &CGF,
 
    RecordDecl *PRD = parent->getParamRecord();
 
-   if( ! PRD)
+   //
+   // a zero-argument method has an empty ParamRecord, but no caller-provided
+   // _param block. On targets where an empty struct has nonzero size (MSVC: 4),
+   // the size check below would mistake it for reusable scratch space.
+   //
+   if( ! PRD || PRD->field_empty())
       return( false);
 
    struct struct_info   parent_info;
